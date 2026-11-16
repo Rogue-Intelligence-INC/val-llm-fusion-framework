@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 
 from valhalla_server import internal, runtime
 from valhalla_server.config import API_KEY, BASE_MODEL, HOST, PORT
-from valhalla_server.inference import _materialize, generate
+from valhalla_server.hybrid import ABSTAIN_TEXT
+from valhalla_server.inference import _materialize
 from valhalla_server.pipeline import job_status, list_models, start_pipeline
 
 # Media ingest carries base64 wav/png items; the engine's own limit is
@@ -385,15 +386,14 @@ class Handler(BaseHTTPRequestHandler):
                     if linked:
                         internal.keep_session(model_id, linked)
                 fate_telemetry = body.get("fate_telemetry")
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"engine abstain: {type(exc).__name__}: {exc}\n")
             text = ""
+            decode_path = "engine_error_abstain"
+        # Empty or failed engine output is an abstention. Never free-generate.
         if not text:
-            try:
-                text, row = generate(model_id, cleaned, incoming.get("max_tokens", 256), float(incoming.get("temperature", 0.3)))
-                decode_path = "transformers_fallback"
-            except Exception as exc:  # noqa: BLE001
-                self._json(503, {"error": str(exc)[-300:]})
-                return
+            text = ABSTAIN_TEXT
+            decode_path = decode_path or "empty_abstain"
         self._json(200, {
             "id": f"chatcmpl-{model_id}",
             "object": "chat.completion",
