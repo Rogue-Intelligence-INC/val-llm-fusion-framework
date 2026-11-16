@@ -3,12 +3,11 @@
 ValhallaBase is the body; the baked LM is only a decode head. The gateway
 decrypts valhalla_base.exe from its VALENC1 copy, runs `serve` on an
 internal port, and talks valhalla-base-v1 to it. The subprocess is stopped
-when this process exits.
+when this process exits (runtime.on_shutdown, before plaintext cleanup).
 """
 
 from __future__ import annotations
 
-import atexit
 import json
 import os
 import subprocess
@@ -16,13 +15,36 @@ import threading
 import time
 import urllib.request
 
-from valhalla_server import runtime
+from valhalla_server import config, runtime
 from valhalla_server.config import INTERNAL_PORT, ROOT
+from valhalla_server.sessions import SessionKey, SessionStore, as_key
 
 _proc: subprocess.Popen | None = None
 _lock = threading.Lock()
-_sessions: dict[str, dict] = {}
-_corpora: dict[str, list[str]] = {}
+# Sessions are keyed by SessionKey(tenant, session_id, model) and persisted
+# in sqlite (see sessions.py). A bare model id still works and means
+# tenant/session "default" (single-tenant legacy behavior).
+_store: SessionStore | None = None
+_store_lock = threading.Lock()
+
+
+def store() -> SessionStore:
+    global _store
+    with _store_lock:
+        if _store is None:
+            _store = SessionStore(config.SESSION_DB)
+        return _store
+
+
+def configure_store(new_store: SessionStore | None) -> None:
+    """Swap the session store (tests, alternate DB path)."""
+    global _store
+    with _store_lock:
+        _store = new_store
+
+
+def session_lock(key: object) -> threading.RLock:
+    return store().lock_for(key)
 
 
 def _health() -> bool:
@@ -59,7 +81,7 @@ def start(lm_model_dir: str) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        atexit.register(stop)
+        runtime.on_shutdown(stop)
         for _ in range(60):
             if _health():
                 return True
@@ -173,45 +195,48 @@ def bundle_lines(lines: list[str], threshold: float = 0.85) -> list[str]:
     return out
 
 
-_media_items: dict[str, list[dict]] = {}
-
-
-def keep_media_items(key: str, items: list[dict]) -> None:
-    """Registry of co-ingested media items per model, in engine corpus
+def keep_media_items(key: object, items: list[dict]) -> None:
+    """Registry of co-ingested media items per session, in engine corpus
     order (only text-bearing items occupy a corpus line)."""
     if items:
-        _media_items[key] = items
+        store().put_media(as_key(key), items)
 
 
-def media_items(key: str) -> list[dict]:
-    return list(_media_items.get(key) or [])
+def media_items(key: object) -> list[dict]:
+    return store().media(as_key(key))
 
 
-def session_for(key: str) -> dict | None:
-    return _sessions.get(key)
+def session_for(key: object) -> dict | None:
+    return store().session(as_key(key))
 
 
-def drop_session(key: str) -> None:
-    _sessions.pop(key, None)
-    _corpora.pop(key, None)
+def drop_session(key: object) -> None:
+    store().drop(as_key(key))
 
 
-def keep_session(key: str, session: dict | None) -> None:
+def keep_session(key: object, session: dict | None) -> None:
     if isinstance(session, dict):
-        _sessions[key] = slim_session(session)
+        store().put_session(as_key(key), slim_session(session))
 
 
-def keep_corpus(key: str, lines: list[str]) -> None:
+def keep_corpus(key: object, lines: list[str]) -> None:
     if lines:
-        _corpora[key] = list(lines)
+        store().put_corpus(as_key(key), lines)
 
 
-def corpus_line(key: str, idx: object) -> str | None:
-    lines = _corpora.get(key) or []
+def corpus_line(key: object, idx: object) -> str | None:
+    lines = corpus_lines(key)
     if isinstance(idx, int) and 0 <= idx < len(lines):
         return lines[idx]
     return None
 
 
-def corpus_lines(key: str) -> list[str]:
-    return list(_corpora.get(key) or [])
+def corpus_lines(key: object) -> list[str]:
+    return store().corpus(as_key(key))
+
+
+__all__ = ["SessionKey", "start", "stop", "infer", "chat_config", "slim_session",
+           "link_session", "bundle_lines", "session_for", "keep_session",
+           "drop_session", "keep_corpus", "corpus_line", "corpus_lines",
+           "keep_media_items", "media_items", "session_lock", "store",
+           "configure_store"]
