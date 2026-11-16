@@ -10,3 +10,15 @@ runtime/*.enc
 *.log
 *.err
 *.zip
+# Local machine config (paths, keys). Template: .env.example
+.env
+# Plaintext artifacts must never be committed (decrypted engines / weights / keys)
+**/.cache/
+*.safetensors
+*.dec
+*.key
+*-key.bin
+# Local sqlite state (also under data/, which is ignored)
+*.db
+*.db-wal
+*.db-shm

@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from valhalla_server.config import DATA, VALHALLA_HOME, VENV_PY
+from valhalla_server.config import CLIP_VISION, DATA, SD_PY, VALHALLA_HOME, VENV_PY
 
 ENCODE_PY = VALHALLA_HOME / "tools" / "valhalla_dl_front" / "encode.py"
 _CACHE_FILE = DATA / "media_feature_cache.json"
@@ -41,8 +41,7 @@ print(json.dumps({"embedding": emb, "encoder": enc}))
 # sentences. Images use a real learned vision encoder, audio uses
 # segment-temporal mel statistics (24 bands x 16 segments = 384),
 # which preserves phoneme sequence shape instead of averaging it away.
-SD_PY = Path(r"C:\Ai\models\.venv-sd\Scripts\python.exe")
-CLIP_VISION = Path(r"C:\Ai\models\ip-adapter\models\image_encoder")
+# SD_PY / CLIP_VISION come from config (VALHALLA_SD_PY / VALHALLA_CLIP_VISION).
 
 # ResNet18 weights are not downloadable on this network (proxy SSL),
 # so images use the locally installed CLIP ViT-H/14 vision encoder
