@@ -18,6 +18,7 @@ from valhalla_server.choice_signals import (
     looks_like_selection_question,
     run_choice_probe,
 )
+from valhalla_server.fuzzy_signals import analyze_fuzzy_signals
 from valhalla_server.fate_coverage import (
     POLICY as VERIFIED_POLICY, decide_official_output, divergent_dual_strength_indexes,
     review, verify)
@@ -284,10 +285,12 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
     trace["question"] = question
     indexes = list(divergent_dual_strength_indexes(question, corpus) or [])
     include_indexes = [(index, "dual_strength_signal") for index in indexes]
+    pre = trace.get("pre_verify_joint_signals") or {}
     if joint_signal_strengthen_enabled():
-        pre = trace.get("pre_verify_joint_signals") or {}
         for index in pre.get("strengthen_indexes") or []:
             include_indexes.append((index, "joint_signal_strengthen"))
+    for index in (pre.get("fuzzy") or {}).get("complement_indexes") or []:
+        include_indexes.append((index, "fuzzy_complement_signal"))
     organized, completion = organize_official_evidence(
         trace, saved.get("row") or {}, saved.get("session") or session, corpus, question,
         include_indexes=include_indexes or None,
@@ -346,11 +349,13 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         thought=thought,
         llm_probe=llm_probe if isinstance(llm_probe, dict) else None,
     )
+    fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
     release = decide_official_output(
         question, corpus, trace, completion, release,
         require_complete_verification=require_complete_verification,
         organized=organized or None,
         choice_signals=signals,
+        fuzzy_analysis=fuzzy,
     )
     trace["step_correction"] = release
     trace["fate_final"] = release.get("fate_final") or {"authority": "fate", "policy": VERIFIED_POLICY}
@@ -374,6 +379,7 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
             "strengthen_indexes": list(signals.get("strengthen_indexes") or []),
             "llm_probe": signals.get("llm_probe"),
         },
+        fuzzy_signals=release.get("fuzzy_signals") or fuzzy,
     )
     if isinstance(release.get("usage"), dict):
         result["usage"] = release["usage"]

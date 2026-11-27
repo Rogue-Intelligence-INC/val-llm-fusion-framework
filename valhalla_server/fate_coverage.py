@@ -11,6 +11,7 @@ from valhalla_server.choice_signals import (
     joint_signal_strengthen_enabled,
     run_choice_probe,
 )
+from valhalla_server.fuzzy_signals import analyze_fuzzy_signals, fuzzy_emit_reason
 from valhalla_server.evidence_completion import candidate_pool, native_responses
 from valhalla_server.fate_field import finite
 
@@ -206,7 +207,7 @@ def _check_facet(index, question, row, session, corpus, facets, context, prepare
     # second source was never considered after the leader failed reverse.
     queued_methods = {"direct_fate_response", "primary"}
     if include_indexes:
-        queued_methods.update({"joint_signal_strengthen", "dual_strength_signal"})
+        queued_methods.update({"joint_signal_strengthen", "dual_strength_signal", "fuzzy_complement_signal"})
     direct = [item for item in candidates[1:]
               if item["method"] in queued_methods
               and item["id"] not in {top["id"], *(entry["id"] for entry in field)}]
@@ -230,29 +231,52 @@ def _check_facet(index, question, row, session, corpus, facets, context, prepare
 
 
 def _joint_includes_for_verify(question, corpus, row):
-    """Test-flag only: nominate high joint-strength lines for the verify pool."""
-    if not joint_signal_strengthen_enabled():
-        return None, None, None
+    """Nominate verify-pool lines: test-flag strengthen, plus fuzzy complements.
+
+    Fuzzy complements are a product-path mechanism. They only enter the pool
+    for checking; they do not loosen require_complete_verification.
+    The test-time LLM probe still runs only when the named flag is on.
+    """
     scores = native_responses(row or {}, corpus)
     options = infer_choice_options(question, corpus)
     probe = None
-    try:
-        from valhalla_server.model_binding import complete as bound_complete
-        probe = run_choice_probe(question, options, corpus, scores, complete=bound_complete)
-    except (HTTPException, OSError, RuntimeError, ValueError, KeyError, TypeError):
-        probe = {"ok": False, "error": "choice_probe_unavailable"}
+    strengthen = joint_signal_strengthen_enabled()
+    if strengthen:
+        try:
+            from valhalla_server.model_binding import complete as bound_complete
+            probe = run_choice_probe(question, options, corpus, scores, complete=bound_complete)
+        except (HTTPException, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            probe = {"ok": False, "error": "choice_probe_unavailable"}
     signals = collect_official_signals(
         question=question, corpus=corpus, responses=scores, llm_probe=probe,
     )
-    includes = [(index, "joint_signal_strengthen") for index in signals.get("strengthen_indexes") or []]
+    fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
+    includes = []
+    seen = set()
+    if strengthen:
+        for index in signals.get("strengthen_indexes") or []:
+            if type(index) is int and index not in seen:
+                includes.append((index, "joint_signal_strengthen"))
+                seen.add(index)
+    if fuzzy.get("is_fuzzy"):
+        for index in fuzzy.get("complement_indexes") or []:
+            if type(index) is int and index not in seen:
+                includes.append((index, "fuzzy_complement_signal"))
+                seen.add(index)
     compact = {
-        "joint_signal_strengthen": True,
+        "joint_signal_strengthen": bool(strengthen),
         "strengthen_indexes": list(signals.get("strengthen_indexes") or []),
         "is_choice": bool(signals.get("is_choice")),
         "options": list((signals.get("options") or {}).get("options") or []),
         "scheme": (signals.get("options") or {}).get("scheme"),
         "llm_probe": signals.get("llm_probe"),
         "line_signals": list(signals.get("line_signals") or [])[:16],
+        "fuzzy": {
+            "is_fuzzy": bool(fuzzy.get("is_fuzzy")),
+            "reasons": list((fuzzy.get("field") or {}).get("reasons") or []),
+            "joint_candidate": fuzzy.get("joint_candidate"),
+            "complement_indexes": list(fuzzy.get("complement_indexes") or []),
+        },
     }
     return includes or None, compact, probe
 
@@ -273,8 +297,11 @@ def verify(question, facets, corpus, probe, prepare_reverse, include_indexes=Non
             include_indexes, pre_signals, pre_probe = _joint_includes_for_verify(question, corpus, whole)
             if pre_signals:
                 trace["pre_verify_joint_signals"] = pre_signals
-                trace["pre_verify_llm_probe"] = pre_probe
-                trace["joint_signal_strengthen"] = True
+                if pre_probe is not None:
+                    trace["pre_verify_llm_probe"] = pre_probe
+                trace["joint_signal_strengthen"] = bool(pre_signals.get("joint_signal_strengthen"))
+                if (pre_signals.get("fuzzy") or {}).get("is_fuzzy"):
+                    trace["pre_verify_fuzzy"] = pre_signals.get("fuzzy")
         trace["reference_context"] = context
         for index, facet in enumerate(facets):
             try:
@@ -407,8 +434,33 @@ def _joint_strength_channel(choice_signals):
     }
 
 
+def _fuzzy_channel(fuzzy_analysis):
+    if not fuzzy_analysis:
+        return None
+    gravity = fuzzy_analysis.get("gravity") or {}
+    return {
+        "is_fuzzy": bool(fuzzy_analysis.get("is_fuzzy")),
+        "reasons": list((fuzzy_analysis.get("field") or {}).get("reasons") or []),
+        "field": fuzzy_analysis.get("field") or {},
+        "signals": list(fuzzy_analysis.get("signals") or []),
+        "complementarity": list(fuzzy_analysis.get("complementarity") or []),
+        "gravity": {
+            "raw_peak_id": gravity.get("raw_peak_id"),
+            "raw_peak_option": gravity.get("raw_peak_option"),
+            "joint_option": gravity.get("joint_option"),
+            "domination_averted": bool(gravity.get("domination_averted")),
+            "basins": list(gravity.get("basins") or []),
+            "pairs": list(gravity.get("pairs") or []),
+            "attraction": gravity.get("attraction") or {},
+        },
+        "joint_candidate": fuzzy_analysis.get("joint_candidate") or {},
+        "complement_indexes": list(fuzzy_analysis.get("complement_indexes") or []),
+    }
+
+
 def decide_official_output(question, corpus, verification, completion, release, *,
-                           require_complete_verification=True, organized=None, choice_signals=None):
+                           require_complete_verification=True, organized=None, choice_signals=None,
+                           fuzzy_analysis=None):
     """Fate makes the official emission decision after all channels are unified.
 
     Official Fate Boost dual-strength judgment (双向/双强): forward two-record
@@ -460,18 +512,34 @@ def decide_official_output(question, corpus, verification, completion, release, 
         # Choice/joint signals never upgrade an abstain to an answer, and never
         # loosen require_complete_verification. A verified emit may still be
         # withheld when the bound LLM thought and the joint option leader conflict.
+        emitted_answer = None
         if decision == "answer" and (choice_signals or {}).get("conflict_reason"):
             decision = "abstain"
             reason = choice_signals["conflict_reason"]
+        if decision == "answer" or (require_complete_verification and verification.get("decision") != "answer"):
+            # Fuzzy joint may rewrite a verified emit, or confirm an abstain; it
+            # never promotes an unverified item to an answer.
+            gate, gate_reason, gate_answer = fuzzy_emit_reason(fuzzy_analysis, verification, {**release, "decision": decision, "answer": release.get("answer")})
+            if gate == "abstain":
+                decision = "abstain"
+                reason = gate_reason or reason
+            elif gate == "answer" and decision == "answer" and gate_answer:
+                reason = gate_reason or reason
+                emitted_answer = gate_answer
         final["decision"] = decision
         final["reason"] = reason
         choice_channel = _choice_channel(choice_signals)
         strength_channel = _joint_strength_channel(choice_signals)
+        fuzzy_channel = _fuzzy_channel(fuzzy_analysis)
         if choice_channel:
             final["channels"]["choice_signals"] = choice_channel
         if strength_channel:
             final["channels"]["joint_signal_strength"] = strength_channel
+        if fuzzy_channel:
+            final["channels"]["fuzzy_signals"] = fuzzy_channel
         payload = {**release, "decision": decision, "reason": reason, "fate_final": final}
+        if emitted_answer is not None and decision == "answer":
+            payload["answer"] = emitted_answer
         if decision != "answer":
             payload["answer"] = ""
             payload["sources"] = []
@@ -481,6 +549,8 @@ def decide_official_output(question, corpus, verification, completion, release, 
             payload["choice_signals"] = choice_channel
         if strength_channel:
             payload["joint_signal_strength"] = strength_channel
+        if fuzzy_channel:
+            payload["fuzzy_signals"] = fuzzy_channel
         return payload
 
     if require_complete_verification and verification.get("decision") != "answer":
