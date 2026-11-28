@@ -344,11 +344,26 @@ def _group_strength(member_indexes, corpus, native, *, kind: str | None = None) 
 
 
 def groups_highly_similar(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    """Two group signals are too alike to pick a winner — withhold for evidence."""
+    """Two group signals are too alike to pick a winner — withhold for evidence.
+
+    Near-equal strength alone is not similarity: disjoint member sets are a
+    multi-strong contest (distinct theses / modules), not a tie to wipe.
+    """
     if not left or not right:
         return False
     if left.get("kind") != right.get("kind"):
         return False
+    # Distinct option labels with exclusive members are competing theses.
+    if (
+        left.get("kind") == "selection_option"
+        and left.get("label")
+        and right.get("label")
+        and left.get("label") != right.get("label")
+    ):
+        m1 = {index for index in (left.get("member_indexes") or []) if type(index) is int}
+        m2 = {index for index in (right.get("member_indexes") or []) if type(index) is int}
+        if m1 and m2 and not (m1 & m2):
+            return False
     s1 = float(left.get("strength") or 0.0)
     s2 = float(right.get("strength") or 0.0)
     peak = max(s1, s2)
@@ -357,8 +372,13 @@ def groups_highly_similar(left: dict[str, Any], right: dict[str, Any]) -> bool:
         return False
     if min(s1, s2) / peak < GROUP_SIMILARITY_RATIO:
         return False
-    n1 = len(left.get("member_indexes") or [])
-    n2 = len(right.get("member_indexes") or [])
+    m1 = {index for index in (left.get("member_indexes") or []) if type(index) is int}
+    m2 = {index for index in (right.get("member_indexes") or []) if type(index) is int}
+    if m1 and m2 and not (m1 & m2):
+        # Disjoint member sets → distinct multi-strong theses, not a tie.
+        return False
+    n1 = len(m1)
+    n2 = len(m2)
     if n1 and n2 and abs(n1 - n2) > max(1, min(n1, n2)):
         return False
     return True
@@ -580,7 +600,11 @@ def readout_assign_chain(member_indexes, corpus) -> dict[str, Any]:
 
 
 def fate_answer_from_winner_signal(field: dict[str, Any] | None, corpus) -> dict[str, Any]:
-    """Produce the answer from the winning signal's complete content (no word-match)."""
+    """Structural readout from the winning signal (numbered / assign only).
+
+    ``selection_option`` groups expose path identity (label) but **do not**
+    answer — Writer must write on winner member lines.
+    """
     field = field or {}
     corpus = list(corpus or [])
     winner_indexes = [
@@ -598,17 +622,21 @@ def fate_answer_from_winner_signal(field: dict[str, Any] | None, corpus) -> dict
     )
     kind = (group or {}).get("kind")
     if kind == "selection_option":
+        # Option label is path identity only — never a structural answer.
+        # Writer (bound LLM) answers on winner member lines; sandwich forbids
+        # emitting winner_label as the official answer.
         label = (group or {}).get("label") or field.get("winner_label")
         if not label:
             return {"ok": False, "reason": "selection_label_empty"}
         return {
-            "ok": True,
-            "answer": str(label).strip(),
-            "method": "selection_option_readout",
+            "ok": False,
+            "reason": "selection_path_only",
+            "method": "selection_option_path",
             "sources": list(winner_indexes),
             "signal_id": winner_sid,
-            "items": [str(label).strip()],
+            "items": [],
             "label": str(label).strip(),
+            "answers": False,
         }
     if not winner_indexes:
         return {"ok": False, "reason": "no_winner"}

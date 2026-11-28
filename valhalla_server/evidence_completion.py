@@ -15,12 +15,12 @@ POLICY = "evidence_completion"
 MODEL_HYBRID_POLICY = "evidence_model_hybrid"
 DIRECT_LIMIT = 8
 CANDIDATE_LIMIT = 12
-# Includes from Valhalla nomination (selection / field-dark / sequence) must not
+# Includes from Valhalla nomination (selection / module / sequence) must not
 # be silently dropped after probe positives fill the small default cap.
 INCLUDE_PRIORITY_METHODS = frozenset({
     "winner_signal",
     "selection_option_signal",
-    "valhalla_field_signal",
+    "module_signal",
     "sequence_id_signal",
     "multi_strength_signal",
 })
@@ -117,7 +117,7 @@ def candidate_pool(row, session, corpus, responses, primary, *, field_first=Fals
     # when first-pass Fate scores left them unranked. Tuples may carry a
     # method name (multi_strength_signal, sequence_id_signal, …).
     # winner_indexes are inserted first so write/judge pools carry signal priority.
-    # Priority Valhalla includes (selection / field-dark / sequence) are applied
+    # Priority Valhalla includes (selection / module / sequence) are applied
     # before probe-ranked fillers so they are not trimmed by CANDIDATE_LIMIT.
     ranked = sorted(responses, key=lambda index: (-responses[index], corpus[index], index))
     candidates = {}

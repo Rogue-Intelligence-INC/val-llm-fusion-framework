@@ -4,9 +4,12 @@ Official-path Fate channel, not a scorer hook. Option labels are inferred
 from the item (question and evidence). The set is not hardcoded to A-D and
 is not keyed off a fixed "The correct answer is (X)" schema.
 
-When option bodies are identified, strength is Fate-native only (bound
-probe over option texts). Lexical overlap / IDF / exclusive-hit mass is not
-used. Diagnostic thought/probe packs do not invent field strength.
+Option ↔ corpus membership is Fate connection (claim as probe query), with
+plain token overlap only when unbound. Adjudication is adaptive: structure
+strength when multi-module, else multi-strong set — no hand-tuned floors,
+stems, aliases, or score blends.
+
+Diagnostic thought/probe packs remain output reference only.
 
 VALHALLA_TEST_JOINT_SIGNAL_STRENGTHEN is a named test-time flag for label-only
 items. It must not become a product default.
@@ -382,11 +385,112 @@ def selection_option_bodies_ready(options: dict[str, Any] | None) -> bool:
     return n_bodies >= 2
 
 
-def fate_option_native_scores(question: str, options: dict[str, Any]) -> dict[str, float]:
-    """Fate-native strength for each identified option (no lexical mass rules).
+def _content_tokens(text: str) -> set[str]:
+    """Plain tokens — no stems, aliases, or stop-lists."""
+    return {
+        tok for tok in re.findall(r"[a-zA-Z0-9\u4e00-\u9fff]+", (text or "").casefold())
+        if len(tok) >= 4 or ("\u4e00" <= tok[:1] <= "\u9fff")
+    }
 
-    Scores option bodies as candidate lines under the question via the bound
-    Fate probe. Empty when unbound / unavailable — then the field withholds.
+
+def option_signal_similarity(body: str, line: str) -> float:
+    """Claim↔line overlap in [0, 1]. Exact containment → 1.0; else Jaccard."""
+    needle = (body or "").strip().casefold()
+    hay = (line or "").strip().casefold()
+    if not needle or not hay:
+        return 0.0
+    if needle in hay or hay in needle:
+        return 1.0
+    left = _content_tokens(needle)
+    right = _content_tokens(hay)
+    if not left or not right:
+        return 0.0
+    inter = len(left & right)
+    if inter <= 0:
+        return 0.0
+    return float(inter / len(left | right))
+
+
+def _fate_connect_scores(claim: str, corpus, indexes: list[int] | None = None) -> dict[int, float]:
+    """Fate connection: score corpus lines under the option claim as query."""
+    corpus = list(corpus or [])
+    if not claim or not corpus:
+        return {}
+    if indexes is None:
+        indexes = list(range(len(corpus)))
+    if not indexes:
+        return {}
+    try:
+        from valhalla_server.bound_fate import score_lines
+        from valhalla_server.model_binding import status as binding_status
+
+        if not (binding_status(optional=True) or {}).get("bound"):
+            return {}
+        subset = [corpus[i] if 0 <= i < len(corpus) else "" for i in indexes]
+        scored, _ = score_lines(claim, subset)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, ImportError):
+        return {}
+    out: dict[int, float] = {}
+    for local_i, abs_i in enumerate(indexes):
+        try:
+            value = float(scored.get(local_i) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value == value:
+            out[abs_i] = value
+    return out
+
+
+def connect_option_to_corpus(
+    body: str,
+    corpus,
+    *,
+    prefer_fate: bool = True,
+) -> list[tuple[int, float, str]]:
+    """Connect option claim → corpus lines (Fate first; token overlap if unbound).
+
+    No hand-tuned floors or score scaling. Positive Fate/overlap only.
+    """
+    corpus = list(corpus or [])
+    body = (body or "").strip()
+    if not body or not corpus:
+        return []
+    connected: list[tuple[int, float, str]] = []
+    if prefer_fate:
+        # Shortlist by any positive overlap to bound Fate cost; empty → full corpus.
+        overlap_idx = [
+            index for index, line in enumerate(corpus)
+            if option_signal_similarity(body, line or "") > 0
+        ]
+        fate_map = _fate_connect_scores(body, corpus, overlap_idx or None)
+        for index, score in fate_map.items():
+            connected.append((index, float(score), "fate_connect"))
+    if not connected:
+        for index, line in enumerate(corpus):
+            sim = option_signal_similarity(body, line or "")
+            if sim > 0:
+                connected.append((index, float(sim), "signal_similarity"))
+    connected.sort(key=lambda row: (-row[1], row[0]))
+    return connected
+
+
+def _scores_are_flat(scores: dict[str, float]) -> bool:
+    values = [float(v) for v in scores.values() if float(v) > 0]
+    if len(values) < 2:
+        return len(values) <= 1
+    return max(values) == min(values)
+
+
+def fate_option_native_scores(
+    question: str,
+    options: dict[str, Any],
+    corpus=None,
+    *,
+    connections: dict[str, list[tuple[int, float, str]]] | None = None,
+) -> dict[str, float]:
+    """Pre-score options via Fate; if flat/empty, use exclusive connection sums.
+
+    No artificial blend of Fate and connection — replace when flat, else Fate only.
     """
     labels = list((options or {}).get("options") or [])
     texts = dict((options or {}).get("option_texts") or {})
@@ -396,37 +500,65 @@ def fate_option_native_scores(question: str, options: dict[str, Any]) -> dict[st
         f"{label}. {(texts.get(label) or '').strip()}".strip()
         for label in labels
     ]
+    out: dict[str, float] = {}
     try:
         from valhalla_server.bound_fate import score_lines
         from valhalla_server.model_binding import status as binding_status
 
-        if not (binding_status() or {}).get("bound"):
-            return {}
-        scored, _ = score_lines(question or "", lines)
+        binding = binding_status(optional=True) or {}
+        if binding.get("bound"):
+            scored, _ = score_lines(question or "", lines)
+            for index, label in enumerate(labels):
+                try:
+                    value = float(scored.get(index) or 0.0)
+                except (TypeError, ValueError):
+                    value = 0.0
+                if value > 0:
+                    out[label] = value
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, ImportError):
-        return {}
-    out: dict[str, float] = {}
-    for index, label in enumerate(labels):
-        try:
-            value = float(scored.get(index) or 0.0)
-        except (TypeError, ValueError):
-            value = 0.0
-        if value > 0:
-            out[label] = value
+        out = {}
+
+    if out and not _scores_are_flat(out):
+        return out
+
+    corpus = list(corpus or [])
+    conn = connections
+    if conn is None and corpus:
+        conn = {
+            label: connect_option_to_corpus((texts.get(label) or "").strip(), corpus)
+            for label in labels
+        }
+    exclusive = _exclusive_option_connections(conn or {})
+    return {
+        label: float(sum(score for _, score, _ in rows))
+        for label, rows in exclusive.items()
+        if rows
+    }
+
+
+def _exclusive_option_connections(
+    connections: dict[str, list[tuple[int, float, str]]],
+) -> dict[str, list[tuple[int, float, str]]]:
+    """Multi-strong exclusivity: one corpus line belongs to one option thesis."""
+    best: dict[int, tuple[str, float, str]] = {}
+    for label, rows in (connections or {}).items():
+        for index, score, channel in rows:
+            if type(index) is not int:
+                continue
+            prev = best.get(index)
+            if prev is None or float(score) > float(prev[1]):
+                best[index] = (label, float(score), channel)
+    out: dict[str, list[tuple[int, float, str]]] = {label: [] for label in connections or {}}
+    for index, (label, score, channel) in best.items():
+        out.setdefault(label, []).append((index, score, channel))
+    for label in out:
+        out[label].sort(key=lambda row: (-row[1], row[0]))
     return out
 
 
 def _option_corpus_members(body: str, corpus) -> list[int]:
-    """Ground an option body to corpus lines that carry it (membership, not strength)."""
-    needle = (body or "").strip().casefold()
-    if not needle or len(needle) < 2:
-        return []
-    members = []
-    for index, line in enumerate(corpus or []):
-        hay = (line or "").casefold()
-        if needle in hay:
-            members.append(index)
-    return members
+    """Back-compat wrapper: signal-connection members (not exact-body-only)."""
+    return [index for index, _score, _channel in connect_option_to_corpus(body, corpus)]
 
 
 def build_selection_option_groups(
@@ -434,45 +566,93 @@ def build_selection_option_groups(
     corpus,
     *,
     fate_scores: dict[str, float] | None = None,
+    connections: dict[str, list[tuple[int, float, str]]] | None = None,
+    line_responses: dict[int, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """One Fate signal group per identified selection option.
-
-    Strength is Fate-native only (``fate_scores``). Corpus lines that contain
-    the option body become ``member_indexes`` (grounding). No exclusive-hit /
-    body-mass / lexical-boost invent-strength.
-    """
+    """One signal group per option thesis; exclusive corpus members + pre-score."""
     from valhalla_server.sequence_signals import field_group_signal_id
+    from valhalla_server.pool_nomination import (
+        detect_signal_modules,
+        structure_complexity_energy,
+    )
 
     corpus = list(corpus or [])
     labels = list((options or {}).get("options") or [])
     texts = dict((options or {}).get("option_texts") or {})
     fate_scores = fate_scores if isinstance(fate_scores, dict) else {}
+    native_probe: dict[int, float] = {}
+    if isinstance(line_responses, dict):
+        for key, value in line_responses.items():
+            if type(key) is not int:
+                continue
+            try:
+                score = float(value)
+            except (TypeError, ValueError):
+                continue
+            if score > 0 and score == score:
+                native_probe[key] = score
+    raw_conn = connections
+    if raw_conn is None:
+        raw_conn = {
+            label: connect_option_to_corpus((texts.get(label) or "").strip(), corpus)
+            for label in labels
+        }
+    exclusive = _exclusive_option_connections(raw_conn)
+    modules = detect_signal_modules(corpus)
+    module_of: dict[int, tuple[int, int]] = {}
+    for span in modules:
+        for index in range(span[0], span[1] + 1):
+            module_of[index] = span
     groups: list[dict[str, Any]] = []
     for label in labels:
         body = (texts.get(label) or "").strip()
-        members = _option_corpus_members(body, corpus)
+        rows = list(exclusive.get(label) or [])
+        members = [index for index, _score, _channel in rows]
         sid_corpus = [corpus[i] for i in members] if members else [f"{label}. {body}"]
         sid = field_group_signal_id(
             list(range(len(sid_corpus))),
             sid_corpus,
         )
         try:
-            strength = float(fate_scores.get(label) or 0.0)
+            pre_score = float(fate_scores.get(label) or 0.0)
         except (TypeError, ValueError):
-            strength = 0.0
-        if strength < 0:
-            strength = 0.0
+            pre_score = 0.0
+        if pre_score < 0:
+            pre_score = 0.0
+        connect_mass = float(sum(score for _, score, _ in rows))
+        if pre_score <= 0 and rows:
+            pre_score = connect_mass
+        # Strength = structure energy of the thesis's primary module (most members).
+        # Same formula as module field — no hand-tuned multipliers.
+        # Score (Fate/connect) is secondary only — 强度优先于打分.
+        struct_energy = 0.0
+        weak_link = 0.0
+        completeness = 0.0
+        if members and len(modules) >= 2 and native_probe:
+            from collections import Counter
+
+            span_hits = Counter(
+                module_of[index] for index in members if index in module_of
+            )
+            if span_hits:
+                primary_span = span_hits.most_common(1)[0][0]
+                metrics = structure_complexity_energy(primary_span, corpus, native_probe)
+                struct_energy = float(metrics.get("energy") or 0.0)
+                weak_link = float(metrics.get("weak_link") or 0.0)
+                completeness = float(metrics.get("completeness") or 0.0)
+        strength = struct_energy if struct_energy > 0 else float(pre_score)
         layers = [
             {
                 "index": index,
                 "depth": depth,
-                "structural": 0.0,
-                "native_score": strength if depth == 0 else 0.0,
-                "layer_fate": strength if depth == 0 else 0.0,
-                "fate_running": strength,
-                "layer_strength": strength,
+                "structural": float(score),
+                "native_score": pre_score if depth == 0 else float(score),
+                "layer_fate": float(score),
+                "fate_running": pre_score,
+                "layer_strength": float(score),
+                "connect_channel": channel,
             }
-            for depth, index in enumerate(members)
+            for depth, (index, score, channel) in enumerate(rows)
         ]
         groups.append({
             "kind": "selection_option",
@@ -481,12 +661,17 @@ def build_selection_option_groups(
             "member_indexes": members,
             "signal_id": sid,
             "group_id": sid,
-            "strength": strength,
-            "structural_total": 0.0,
-            "fate_total": strength,
+            "strength": float(strength),
+            "pre_score": float(pre_score),
+            "connect_mass": connect_mass,
+            "module_weak_link": float(weak_link),
+            "completeness": float(completeness),
+            "structural_total": float(struct_energy or connect_mass),
+            "fate_total": float(pre_score),
             "n_layers": max(1, len(layers)),
             "layers": layers,
-            "fate_native": strength,
+            "fate_native": float(pre_score),
+            "connect_channels": [channel for _, _, channel in rows],
         })
     return groups
 
@@ -497,22 +682,45 @@ def selection_energy_field(
     *,
     fate_scores: dict[str, float] | None = None,
     line_responses: dict[int, float] | None = None,
+    connections: dict[str, list[tuple[int, float, str]]] | None = None,
 ) -> dict[str, Any]:
-    """Option reference path: Fate-native option scores after corpus membership.
+    """Adaptive option adjudication.
 
-    winner_label is set only when the winning option has corpus signal members.
-    Ungrounded options keep selection reference only (no invented line winner).
+    - ≥2 modules + probe → weak-link thesis energy may name a winner path.
+    - Otherwise weak-link is unused → **no thesis sort**: all connected members
+      stay a multi-strong signal set (Writer / 多强比), no ``winner_label``.
     """
+    from valhalla_server.pool_nomination import detect_signal_modules
     from valhalla_server.sequence_signals import groups_highly_similar
 
     corpus = list(corpus or [])
-    groups = build_selection_option_groups(options, corpus, fate_scores=fate_scores)
+    groups = build_selection_option_groups(
+        options, corpus,
+        fate_scores=fate_scores,
+        connections=connections,
+        line_responses=line_responses,
+    )
     grounded = [group for group in groups if group.get("member_indexes")]
-    # Prefer options that have corpus signal members when ranking for a label.
+    native_probe = False
+    if isinstance(line_responses, dict):
+        for key, value in line_responses.items():
+            if type(key) is not int:
+                continue
+            try:
+                if float(value) > 0:
+                    native_probe = True
+                    break
+            except (TypeError, ValueError):
+                continue
+    n_modules = len(detect_signal_modules(corpus))
+    # Adaptive gate: thesis winner only when weak-link structure energy applies.
+    weak_link_thesis = bool(n_modules >= 2 and native_probe and grounded)
+    # 强度优先于打分: structure strength first, Fate/connect score only breaks ties.
     ranked = sorted(
         groups,
         key=lambda row: (
             -float(row.get("strength") or 0.0),
+            -float(row.get("pre_score") or 0.0),
             0 if row.get("member_indexes") else 1,
             row.get("label") or "",
         ),
@@ -540,58 +748,13 @@ def selection_energy_field(
             if index not in ranked_indexes:
                 ranked_indexes.append(index)
 
-    winner = None
-    runner_up = None
-    for group in ranked:
-        if group.get("member_indexes"):
-            if winner is None:
-                winner = group
-            elif runner_up is None:
-                runner_up = group
-                break
-    if winner is None and ranked:
-        # No corpus-grounded option: selection reference only — do not invent a
-        # corpus-line winner path (Writer/Fate may still answer from 补齐 evidence).
-        del line_responses  # accepted for call-site compatibility
-        return {
-            "kind": "integrated_energy_field",
-            "sequence_kind": "selection_options",
-            "energy": sum(float(group.get("strength") or 0.0) for group in ranked),
-            "n_members": 0,
-            "n_groups": len(ranked),
-            "groups": ranked,
-            "nodes": nodes,
-            "index_signal_ids": {},
-            "member_scores": [],
-            "leader_index": None,
-            "winner_group_id": None,
-            "winner_signal_id": None,
-            "winner_label": None,
-            "winner_indexes": [],
-            "ranked_indexes": [],
-            "similar_groups": False,
-            "similar_group_ids": [],
-            "decisive": False,
-            "option_only": True,
-            "corpus_signal_winner": False,
-            "grounded_options": 0,
-        }
-
-    winner_strength = float((winner or {}).get("strength") or 0.0)
-    decisive = bool(winner and winner.get("member_indexes") and winner_strength >= SELECTION_GROUP_FLOOR)
-    similar = bool(
-        decisive and winner and runner_up and groups_highly_similar(winner, runner_up)
-    )
-    winner_sid = (winner or {}).get("signal_id") or (winner or {}).get("group_id") if decisive else None
-    # Label only after corpus signal members were selected.
-    winner_label = (winner or {}).get("label") if decisive and not similar else None
-    winner_indexes = list((winner or {}).get("member_indexes") or []) if decisive and not similar else []
-    return {
+    base = {
         "kind": "integrated_energy_field",
         "sequence_kind": "selection_options",
         "energy": sum(float(group.get("strength") or 0.0) for group in ranked),
         "n_members": len(ranked_indexes),
         "n_groups": len(ranked),
+        "n_modules": n_modules,
         "groups": ranked,
         "nodes": nodes,
         "index_signal_ids": index_signal,
@@ -607,12 +770,68 @@ def selection_energy_field(
             }
             for row in nodes
         ],
+        "option_only": True,
+        "corpus_signal_winner": False,
+        "grounded_options": len(grounded),
+    }
+
+    if not grounded:
+        return {
+            **base,
+            "leader_index": None,
+            "winner_group_id": None,
+            "winner_signal_id": None,
+            "winner_label": None,
+            "winner_indexes": [],
+            "ranked_indexes": [],
+            "similar_groups": False,
+            "similar_group_ids": [],
+            "decisive": False,
+            "adjudication_mode": "ungrounded",
+        }
+
+    if not weak_link_thesis:
+        # Single module / no probe contrast: 集合强信号 — no thesis sort winner.
+        return {
+            **base,
+            "leader_index": None,
+            "winner_group_id": None,
+            "winner_signal_id": None,
+            "winner_label": None,
+            "winner_indexes": [],
+            # All connected members enter the multi-strong set / write pool.
+            "ranked_indexes": ranked_indexes,
+            "similar_groups": False,
+            "similar_group_ids": [],
+            "decisive": False,
+            "adjudication_mode": "multi_strong_set",
+        }
+
+    winner = None
+    runner_up = None
+    for group in ranked:
+        if group.get("member_indexes"):
+            if winner is None:
+                winner = group
+            elif runner_up is None:
+                runner_up = group
+                break
+    winner_strength = float((winner or {}).get("strength") or 0.0)
+    decisive = bool(winner and winner.get("member_indexes") and winner_strength >= SELECTION_GROUP_FLOOR)
+    similar = bool(
+        decisive and winner and runner_up and groups_highly_similar(winner, runner_up)
+    )
+    winner_sid = (winner or {}).get("signal_id") or (winner or {}).get("group_id") if decisive else None
+    winner_label = (winner or {}).get("label") if decisive and not similar else None
+    winner_indexes = list((winner or {}).get("member_indexes") or []) if decisive and not similar else []
+    return {
+        **base,
         "leader_index": winner_indexes[0] if winner_indexes else None,
         "winner_group_id": winner_sid,
         "winner_signal_id": winner_sid,
         "winner_label": winner_label,
         "winner_indexes": winner_indexes,
-        "ranked_indexes": ranked_indexes if decisive else [],
+        "ranked_indexes": ranked_indexes,
         "similar_groups": similar,
         "similar_group_ids": (
             [
@@ -621,10 +840,8 @@ def selection_energy_field(
             ]
             if similar else []
         ),
-        "decisive": decisive,
-        "option_only": True,
-        "corpus_signal_winner": False,
-        "grounded_options": len(grounded),
+        "decisive": bool(decisive and not similar and winner_indexes),
+        "adjudication_mode": "weak_link_thesis",
     }
 
 
@@ -681,11 +898,21 @@ def collect_official_signals(
     fate_scores: dict[str, float] = dict(option_fate_scores or {}) if option_fate_scores is not None else {}
     line_responses = _normalize_responses(responses, len(_corpus_texts(corpus)))
     if selection_option_bodies_ready(options):
-        # Option is the selection reference path: Fate-native + corpus members.
+        # Option theses: signal-connect → pre-score → multi-strong field.
+        texts = dict((options or {}).get("option_texts") or {})
+        connections = {
+            label: connect_option_to_corpus((texts.get(label) or "").strip(), corpus)
+            for label in list((options or {}).get("options") or [])
+        }
         if option_fate_scores is None:
-            fate_scores = fate_option_native_scores(question, options)
+            fate_scores = fate_option_native_scores(
+                question, options, corpus, connections=connections,
+            )
         selection_field = selection_energy_field(
-            options, corpus, fate_scores=fate_scores, line_responses=line_responses,
+            options, corpus,
+            fate_scores=fate_scores,
+            line_responses=line_responses,
+            connections=connections,
         )
         option_only = True
         if selection_field.get("winner_label"):

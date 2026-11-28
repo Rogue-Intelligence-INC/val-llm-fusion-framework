@@ -1,29 +1,33 @@
-"""Write-pool nomination: probe ⊕ Valhalla signal channels.
+"""Write-pool nomination: probe ⊕ Valhalla module signals (one pool).
 
-Probe scores remain a quality channel. Admission also takes sequence members,
-grounded selection-option members, and (for selection questions) representatives
-from large probe-dark contiguous field regions so one-sided probe zeros cannot
-keep an entire document out of the check/write pool.
+Probe scores remain a quality channel. Corpus is partitioned into signal
+modules (``sig_group_``) by structural headers — not by probe-dark spans.
+Each module enters the same write pool; module energy uses completeness ×
+(weak_link floor+gain). Dark-zone rescue is intentionally absent.
 """
 from __future__ import annotations
 
+from math import log1p
 from typing import Any
 
 from valhalla_server.multi_strength import multi_strength_indexes
 from valhalla_server.sequence_signals import (
     detect_sequence_structure,
+    field_group_signal_id,
     line_organization_mass,
     line_signal_id,
     sequence_include_indexes,
 )
 
-# Large dark span: at least this many lines, or this fraction of the corpus.
-DARK_MIN_LINES = 8
-DARK_MIN_FRACTION = 0.15
-# Max representatives nominated per dark field span.
-FIELD_REPS_PER_SPAN = 4
-# Probe positives must not already span most of the corpus.
-LIT_COVERAGE_MAX = 0.70
+# Structural module headers are short relative to body lines.
+HEADER_MAX_CHARS = 120
+MIN_MODULE_LINES = 8
+FIELD_REPS_PER_MODULE = 4
+FIELD_REPS_CAP = 12
+COMPLETENESS_LINE_WEIGHT = 1.0
+COMPLETENESS_LOG_WEIGHT = 2.0
+WEAK_LINK_FLOOR = 0.25
+WEAK_LINK_GAIN = 1.0
 
 
 def _native_map(responses) -> dict[int, float]:
@@ -42,116 +46,300 @@ def _native_map(responses) -> dict[int, float]:
     return out
 
 
-def _contiguous_dark_spans(n: int, native: dict[int, float]) -> list[tuple[int, int]]:
-    """Inclusive (start, end) spans where every line has native <= 0."""
-    spans: list[tuple[int, int]] = []
-    start = None
-    for index in range(n):
-        dark = native.get(index, 0.0) <= 0
-        if dark:
-            if start is None:
-                start = index
-        elif start is not None:
-            spans.append((start, index - 1))
-            start = None
-    if start is not None:
-        spans.append((start, n - 1))
-    return spans
+def detect_signal_modules(corpus) -> list[tuple[int, int]]:
+    """Split corpus into modules at repeated structural headers.
 
-
-def _span_len(span: tuple[int, int]) -> int:
-    return span[1] - span[0] + 1
-
-
-def _large_span(span: tuple[int, int], n: int) -> bool:
-    need = max(DARK_MIN_LINES, int(n * DARK_MIN_FRACTION + 0.999))
-    return _span_len(span) >= need
-
-
-def _field_representatives(span: tuple[int, int], corpus, *, limit: int = FIELD_REPS_PER_SPAN) -> list[int]:
-    """Evenly spaced field samples across the span, then organization-mass fill."""
-    start, end = span
-    if start > end or not (0 <= start < len(corpus)):
-        return []
-    end = min(end, len(corpus) - 1)
-    width = end - start
-    picks: list[int] = []
-    # Spread samples so a long dark document is not only endpoints.
-    slots = max(limit, 3)
-    for step in range(slots):
-        if slots == 1:
-            index = start
-        else:
-            index = start + int(round(width * step / (slots - 1)))
-        index = max(start, min(end, index))
-        if index not in picks:
-            picks.append(index)
-    ranked = sorted(
-        range(start, end + 1),
-        key=lambda index: (-line_organization_mass(corpus[index]), index),
-    )
-    for index in ranked:
-        if index not in picks:
-            picks.append(index)
-        if len(picks) >= limit:
-            break
-    return picks[:limit]
-
-
-def probe_dark_field_indexes(
-    question: str,
-    corpus,
-    responses=None,
-    *,
-    choice_signals: dict[str, Any] | None = None,
-) -> list[tuple[int, str]]:
-    """Nominate reps from large probe-dark regions (selection questions only)."""
-    from valhalla_server.choice_signals import (
-        infer_choice_options,
-        looks_like_selection_question,
-    )
-
+    Multi-document dumps often restart with the same short header line
+    (e.g. ``Analysis of legal article``). That is a module boundary — modules
+    get distinct ``sig_group_`` ids. Without repeated headers, one module.
+    """
     corpus = list(corpus or [])
     n = len(corpus)
     if n == 0:
         return []
-    options = (choice_signals or {}).get("options") if isinstance(choice_signals, dict) else None
-    if not isinstance(options, dict):
-        options = infer_choice_options(question, corpus)
-    is_selection = bool(
-        looks_like_selection_question(question)
-        or (options or {}).get("is_choice")
-        or (isinstance(choice_signals, dict) and choice_signals.get("is_choice"))
+    starts = [0]
+    seen_short: dict[str, int] = {}
+    first = (corpus[0] or "").strip().casefold()
+    if first and len(first) <= HEADER_MAX_CHARS:
+        seen_short[first] = 0
+    for index in range(1, n):
+        key = (corpus[index] or "").strip().casefold()
+        if not key or len(key) > HEADER_MAX_CHARS:
+            continue
+        if key in seen_short and index - starts[-1] >= MIN_MODULE_LINES:
+            starts.append(index)
+        elif key not in seen_short:
+            seen_short[key] = index
+    spans: list[tuple[int, int]] = []
+    for offset, start in enumerate(starts):
+        end = starts[offset + 1] - 1 if offset + 1 < len(starts) else n - 1
+        if end >= start:
+            spans.append((start, end))
+    return spans or [(0, n - 1)]
+
+
+def structure_complexity_energy(
+    span: tuple[int, int],
+    corpus,
+    native: dict[int, float],
+) -> dict[str, float]:
+    """Module energy: completeness × (weak_link floor + gain)."""
+    start, end = span
+    if not corpus or start > end:
+        return {
+            "energy": 0.0,
+            "completeness": 0.0,
+            "connection": 0.0,
+            "weak_link": 1.0,
+            "n_members": 0.0,
+            "n_probe": 0.0,
+            "probe_sum": 0.0,
+        }
+    end = min(end, len(corpus) - 1)
+    start = max(0, start)
+    n = end - start + 1
+    n_probe = 0
+    probe_sum = 0.0
+    for index in range(start, end + 1):
+        score = float(native.get(index, 0.0) or 0.0)
+        if score > 0:
+            n_probe += 1
+            probe_sum += score
+    connection = min(1.0, n_probe / n)
+    weak_link = 1.0 - connection
+    completeness = n * COMPLETENESS_LINE_WEIGHT + log1p(n) * COMPLETENESS_LOG_WEIGHT
+    energy = completeness * (WEAK_LINK_FLOOR + weak_link * WEAK_LINK_GAIN)
+    return {
+        "energy": float(energy),
+        "completeness": float(completeness),
+        "connection": float(connection),
+        "weak_link": float(weak_link),
+        "n_members": float(n),
+        "n_probe": float(n_probe),
+        "probe_sum": float(probe_sum),
+    }
+
+
+def line_signal_energy(index: int, corpus, native: dict[int, float] | None = None) -> float:
+    """Per-line energy: Fate-probe ⊕ organization mass (no even sampling)."""
+    native = native or {}
+    try:
+        probe = float(native.get(index, 0.0) or 0.0)
+    except (TypeError, ValueError):
+        probe = 0.0
+    if probe < 0 or probe != probe:
+        probe = 0.0
+    org = line_organization_mass(corpus[index] if 0 <= index < len(corpus) else "")
+    return probe * 10.0 + float(org)
+
+
+def _module_path_indexes(
+    span: tuple[int, int],
+    corpus,
+    *,
+    native: dict[int, float] | None = None,
+    region_energy: float = 0.0,
+) -> list[int]:
+    start, end = span
+    if start > end or not corpus:
+        return []
+    end = min(end, len(corpus) - 1)
+    start = max(0, start)
+    native = native or {}
+    rep_n = min(
+        FIELD_REPS_CAP,
+        max(FIELD_REPS_PER_MODULE, int(round(float(region_energy or 0.0) / 15.0))),
     )
-    if not is_selection:
-        return []
+    ranked = sorted(
+        range(start, end + 1),
+        key=lambda index: (-line_signal_energy(index, corpus, native), index),
+    )
+    return ranked[:rep_n]
 
+
+def energy_path_indexes(
+    span: tuple[int, int],
+    corpus,
+    *,
+    native: dict[int, float] | None = None,
+    region_energy: float = 0.0,
+) -> list[int]:
+    return _module_path_indexes(span, corpus, native=native, region_energy=region_energy)
+
+
+def refresh_region_probe_energy(
+    question: str,
+    corpus,
+    span: tuple[int, int],
+    *,
+    prior_native: dict[int, float] | None = None,
+) -> dict[int, float]:
+    """Re-score one module with Fate probe for in-module signal energy."""
+    start, end = span
+    merged = dict(prior_native or {})
+    if start > end or not corpus:
+        return merged
+    end = min(end, len(corpus) - 1)
+    start = max(0, start)
+    subset = list(corpus[start: end + 1])
+    try:
+        from valhalla_server.bound_fate import score_lines
+        from valhalla_server import model_binding
+
+        if model_binding.resolve() is None:
+            return merged
+        scores, _traces = score_lines(question, subset)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return merged
+    for local_i, score in (scores or {}).items():
+        if type(local_i) is not int:
+            continue
+        abs_i = start + local_i
+        try:
+            value = float(score)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value == value:
+            merged[abs_i] = max(value, float(merged.get(abs_i, 0.0) or 0.0))
+    return merged
+
+
+def build_module_energy_field(corpus, responses=None) -> dict[str, Any]:
+    """One ``sig_group_`` module per structural partition; score module energy."""
+    corpus = list(corpus or [])
     native = _native_map(responses)
-    positives = sorted(native)
-    if not positives:
-        return []
-    lit_lo, lit_hi = positives[0], positives[-1]
-    if (lit_hi - lit_lo + 1) >= int(n * LIT_COVERAGE_MAX):
-        # Probe already spans most of the field; no dark-region rescue.
-        return []
+    modules = detect_signal_modules(corpus)
+    regions: list[dict[str, Any]] = []
+    for span in modules:
+        members = list(range(span[0], span[1] + 1))
+        metrics = structure_complexity_energy(span, corpus, native)
+        regions.append({
+            "kind": "signal_module",
+            "span": span,
+            "member_indexes": members,
+            "signal_id": field_group_signal_id(members, corpus),
+            **metrics,
+        })
+    ranked = sorted(
+        regions,
+        key=lambda row: (
+            -float(row.get("energy") or 0.0),
+            -(row.get("n_members") or 0),
+            row.get("signal_id") or "",
+        ),
+    )
+    winner = ranked[0] if ranked and float(ranked[0].get("energy") or 0.0) > 0 else None
+    winner_indexes: list[int] = []
+    if winner:
+        winner_indexes = _module_path_indexes(
+            tuple(winner["span"]), corpus,
+            native=native,
+            region_energy=float(winner.get("energy") or 0.0),
+        )
+    return {
+        "kind": "module_energy_field",
+        "regions": ranked,
+        "n_regions": len(ranked),
+        "n_modules": len(modules),
+        "winner": winner,
+        "winner_signal_id": (winner or {}).get("signal_id"),
+        "winner_indexes": winner_indexes,
+        "winner_energy": float((winner or {}).get("energy") or 0.0),
+        "winner_weak_link": float((winner or {}).get("weak_link") or 0.0),
+        "winner_completeness": float((winner or {}).get("completeness") or 0.0),
+        "decisive": bool(winner and winner_indexes and len(modules) >= 1),
+    }
 
-    out: list[tuple[int, str]] = []
-    seen: set[int] = set()
-    dark = [span for span in _contiguous_dark_spans(n, native) if _large_span(span, n)]
-    # Prefer spans fully outside the lit coverage [lit_lo, lit_hi]; only fall
-    # back to large internal gaps when no external dark document remains.
-    external = [span for span in dark if span[1] < lit_lo or span[0] > lit_hi]
-    internal = [span for span in dark if span not in external]
-    ordered = external if external else internal
-    for span in ordered:
-        for index in _field_representatives(span, corpus):
-            if index in seen or index in native:
+
+# Back-compat alias used by evidence / tests during rename.
+def build_structure_energy_field(corpus, responses=None) -> dict[str, Any]:
+    return build_module_energy_field(corpus, responses)
+
+
+def module_as_integrated_energy_field(corpus, responses=None) -> dict[str, Any] | None:
+    """Project modules onto the global integrated-energy winner contract.
+
+    Same shape as sequence ``integrated_energy_field`` so compare / apply_winner
+    / integrate share one adjudication path. Returns None when <2 modules.
+    """
+    field = build_module_energy_field(corpus, responses)
+    if (field.get("n_modules") or 0) < 2:
+        return None
+    winner = field.get("winner")
+    if not isinstance(winner, dict):
+        return None
+    winner_members = list(winner.get("member_indexes") or [])
+    if not winner_members:
+        return None
+    index_signal: dict[int, str] = {}
+    ranked_indexes: list[int] = []
+    nodes: list[dict[str, Any]] = []
+    groups: list[dict[str, Any]] = []
+    for region in field.get("regions") or []:
+        sid = region.get("signal_id") or region.get("group_id")
+        members = list(region.get("member_indexes") or [])
+        groups.append({
+            "kind": "signal_module",
+            "label": None,
+            "member_indexes": members,
+            "signal_id": sid,
+            "group_id": sid,
+            "strength": float(region.get("energy") or 0.0),
+            "span": region.get("span"),
+            "weak_link": region.get("weak_link"),
+            "completeness": region.get("completeness"),
+        })
+        for index in members:
+            if type(index) is not int:
                 continue
-            # Touch materialization so each nominee carries a Valhalla sig_ id.
-            _ = line_signal_id(corpus[index])
-            out.append((index, "valhalla_field_signal"))
-            seen.add(index)
-    return out
+            index_signal[index] = sid
+            if index not in ranked_indexes:
+                ranked_indexes.append(index)
+            nodes.append({
+                "index": index,
+                "group_id": sid,
+                "signal_id": sid,
+                "mass": float(region.get("energy") or 0.0),
+                "structural": float(region.get("completeness") or 0.0),
+                "native_score": 0.0,
+            })
+    winner_sid = winner.get("signal_id") or winner.get("group_id")
+    return {
+        "kind": "integrated_energy_field",
+        "sequence_kind": "signal_modules",
+        "energy": float(field.get("winner_energy") or 0.0),
+        "n_members": len(ranked_indexes),
+        "n_groups": int(field.get("n_modules") or len(groups)),
+        "groups": groups,
+        "nodes": nodes,
+        "index_signal_ids": index_signal,
+        "member_scores": [
+            {
+                "index": row["index"],
+                "score": row["mass"],
+                "structural": row["structural"],
+                "native_score": row["native_score"],
+                "group_id": row.get("group_id"),
+                "signal_id": row.get("signal_id"),
+            }
+            for row in nodes
+        ],
+        "leader_index": winner_members[0],
+        "winner_group_id": winner_sid,
+        "winner_signal_id": winner_sid,
+        "winner_label": None,
+        "winner_indexes": winner_members,
+        "ranked_indexes": ranked_indexes,
+        "similar_groups": False,
+        "similar_group_ids": [],
+        "decisive": True,
+        "module_energy": {
+            "winner_energy": field.get("winner_energy"),
+            "winner_weak_link": field.get("winner_weak_link"),
+            "winner_completeness": field.get("winner_completeness"),
+            "n_modules": field.get("n_modules"),
+        },
+    }
 
 
 def selection_member_indexes(
@@ -175,8 +363,36 @@ def selection_member_indexes(
                 seen.add(index)
     for index in (field.get("ranked_indexes") or []) if isinstance(field, dict) else []:
         if type(index) is int and index not in seen:
-            # ranked_indexes are also grounded members when decisive.
             out.append((index, "selection_option_signal"))
+            seen.add(index)
+    return out
+
+
+def module_signal_indexes(
+    corpus,
+    responses=None,
+    *,
+    choice_signals: dict[str, Any] | None = None,
+) -> list[tuple[int, str]]:
+    """Nominate energy-ranked lines from every signal module into one pool."""
+    del choice_signals  # modules are corpus-structural; choice only gates path use
+    field = build_module_energy_field(corpus, responses)
+    native = _native_map(responses)
+    out: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    for region in field.get("regions") or []:
+        span = tuple(region.get("span") or ())
+        if len(span) != 2:
+            continue
+        for index in _module_path_indexes(
+            span, corpus,
+            native=native,
+            region_energy=float(region.get("energy") or 0.0),
+        ):
+            if index in seen:
+                continue
+            _ = line_signal_id(corpus[index])
+            out.append((index, "module_signal"))
             seen.add(index)
     return out
 
@@ -189,9 +405,9 @@ def nominate_write_pool_indexes(
     choice_signals: dict[str, Any] | None = None,
     extra_includes=None,
 ) -> list[tuple[int, str]]:
-    """Union of probe / sequence / selection-member / field-dark nominations.
+    """Single pool: probe ∪ sequence ∪ selection members ∪ module signals.
 
-    Returns ``(index, method)`` tuples. Dedupes by index, first channel wins.
+    No probe-dark channel. Modules are distinct ``sig_group_`` partitions.
     """
     corpus = list(corpus or [])
     out: list[tuple[int, str]] = []
@@ -222,8 +438,8 @@ def nominate_write_pool_indexes(
     for index, method in selection_member_indexes(choice_signals):
         add(index, method)
 
-    for index, method in probe_dark_field_indexes(
-        question, corpus, responses, choice_signals=choice_signals,
+    for index, method in module_signal_indexes(
+        corpus, responses, choice_signals=choice_signals,
     ):
         add(index, method)
 

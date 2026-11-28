@@ -320,7 +320,7 @@ def _joint_includes_for_verify(question, corpus, row):
     """Nominate verify-pool lines: Valhalla signal channels + fuzzy complements.
 
     Uses the same write-pool nominator (probe ∪ sequence ∪ selection members ∪
-    probe-dark field reps) so facet check sees both docs on multi-doc choice.
+    module signals) so facet check sees every structural module in one pool.
     Fuzzy complements remain check-only; they do not loosen verification.
     """
     from valhalla_server.pool_nomination import nominate_write_pool_indexes

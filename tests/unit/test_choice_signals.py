@@ -159,8 +159,11 @@ class InferChoiceOptionsTests(unittest.TestCase):
         self.assertEqual(labels, {"A", "B", "C"})
         field = collected.get("selection_field") or {}
         self.assertEqual(field.get("n_groups"), 3)
-        self.assertEqual(field.get("winner_label"), "A")
-        self.assertEqual(field.get("winner_indexes"), [0])
+        # Single module → adaptive multi_strong_set (no thesis winner_label).
+        self.assertEqual(field.get("adjudication_mode"), "multi_strong_set")
+        self.assertIsNone(field.get("winner_label"))
+        self.assertEqual(field.get("winner_indexes") or [], [])
+        self.assertIn(0, field.get("ranked_indexes") or [])
         self.assertFalse(field.get("similar_groups"))
         self.assertTrue(field.get("option_only"))
         by_label = {g["label"]: g for g in groups}
@@ -196,7 +199,9 @@ class InferChoiceOptionsTests(unittest.TestCase):
             },
         )
         field = collected.get("selection_field") or {}
-        self.assertEqual(field.get("winner_label"), "A")
+        # Adaptive: no weak-link → no label lock from Fate-native rank alone.
+        self.assertEqual(field.get("adjudication_mode"), "multi_strong_set")
+        self.assertIsNone(field.get("winner_label"))
         self.assertIsNone(collected.get("conflict_reason"))
         self.assertEqual(collected.get("strengthen_indexes"), [])
         for group in collected.get("option_groups") or []:

@@ -338,8 +338,9 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
 
     This is a selection path, not a solo Valhalla answerer. Probe scores +
     field adjudication choose ``sig_group_`` / winner indexes; losing field
-    members stay out of the pool. Structural readout (numbered / VAR) is only
-    a path hint for the Writer — never the official answer itself.
+    members stay out of the pool. Structural readout (numbered / VAR) may
+    supply set-style answers. Selection ``winner_label`` is path identity
+    only — never copied into the official answer (no label lock).
     Fuzzy / similar-group cases skip this rewrite.
     """
     del fuzzy_analysis  # reserved: similar-group skip uses adjudication only
@@ -371,8 +372,26 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
         return release, False
 
     # Path selection metadata (not an answer).
+    # Only structural readouts (numbered / assign chains) may supply answer text.
+    # Selection option labels are path identity — never the official answer.
+    _STRUCTURAL_ANSWER_READOUTS = frozenset({
+        "numbered_frequency_readout",
+        "assign_chain_readout",
+    })
     readout = fate_answer_from_winner_signal(energy_field, corpus)
-    path_hint = (readout.get("answer") or "").strip() if readout.get("ok") else ""
+    raw_hint = (readout.get("answer") or "").strip() if readout.get("ok") else ""
+    path_hint = ""
+    if (
+        readout.get("ok")
+        and readout.get("method") in _STRUCTURAL_ANSWER_READOUTS
+        and raw_hint
+    ):
+        path_hint = raw_hint
+    # Hard ban: never emit a bare winner_label / option letter as the answer.
+    if winner_label and path_hint == str(winner_label).strip():
+        path_hint = ""
+    if selection_field:
+        path_hint = ""
     release = {
         **release,
         "winner_signal_id": winner_signal_id,
@@ -382,8 +401,13 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
             "winner_indexes": list(winner_indexes),
             "winner_label": winner_label,
             "readout_hint": path_hint or None,
-            "readout_method": readout.get("method") if path_hint else None,
+            "readout_method": (
+                readout.get("method")
+                if path_hint
+                else (readout.get("method") if selection_field else None)
+            ),
             "answers": False,
+            "label_is_path_only": bool(selection_field or winner_label),
         },
     }
 
@@ -403,7 +427,7 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
         }, False
 
     # Write pool = selected path only. Writer (bound LLM) produces the answer.
-    # path_hint stays on winner_path metadata — never copied through as the answer.
+    # Structural path_hint (numbered/assign) may correct form; option labels never answer.
     raw_pool = [{
         "id": index,
         "text": corpus[index],
@@ -444,9 +468,16 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
     elif writer_status == "ok":
         writer_status = "abstained" if isinstance(proposal, dict) else "empty"
 
-    # Valhalla corrects after Writer: structured form of the selected signal
-    # (readout_hint) is the correction target — not a solo skip of the Writer.
-    answer = path_hint or writer_answer
+    # Structural readout may supply set-style answers (cwe/vt). Selection paths
+    # always take Writer text — never winner_label / bare option letter.
+    if selection_field:
+        answer = writer_answer
+    else:
+        answer = path_hint or writer_answer
+    if winner_label and answer == str(winner_label).strip() and selection_field:
+        # Writer echoed only the path letter with no body — keep as Writer output,
+        # but never treat it as a Valhalla label lock (path_hint_used stays false).
+        pass
     if not answer:
         return _path_only(writer_status or "empty")
     sources = []
@@ -482,10 +513,12 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
             "signal_id": winner_signal_id,
             "sources": ordered,
             "method": (
-                "valhalla_correct_on_winner_path" if path_hint else "writer_on_winner_path"
+                "valhalla_correct_on_winner_path" if path_hint and not selection_field
+                else "writer_on_winner_path"
             ),
             "writer_status": writer_status,
-            "path_hint_used": bool(path_hint),
+            "path_hint_used": bool(path_hint) and not selection_field,
+            "label_locked": False,
         },
     }, True
 
@@ -566,12 +599,16 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
     )
     early_adj = early_multi.get("field_adjudication") or {}
     early_field = early_multi.get("energy_field") or {}
+    # One global winner path: field_adjudication (options, modules, or sequence).
     winner_indexes = list(early_adj.get("winner_indexes") or [])
     winner_signal_id = early_adj.get("winner_signal_id") or early_adj.get("winner_group_id")
+    module_meta = (
+        early_field.get("module_energy")
+        if isinstance(early_field, dict) and isinstance(early_field.get("module_energy"), dict)
+        else {}
+    )
     exclude_indexes = None
     if early_adj.get("anti_contamination") and winner_indexes:
-        # 反污染: losing field members stay out of the write pool.
-        # Do not treat probe-dark documents as contamination.
         exclude_indexes = [
             index for index in (early_field.get("ranked_indexes") or [])
             if type(index) is int and index not in set(winner_indexes)
@@ -606,6 +643,9 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         "winner_signal_id": winner_signal_id,
         "exclude_indexes": list(exclude_indexes or []),
         "anti_contamination": bool(early_adj.get("anti_contamination")),
+        "adjudication_kind": early_adj.get("kind"),
+        "sequence_kind": early_field.get("sequence_kind"),
+        "module_energy": module_meta if isinstance(module_meta, dict) else {},
         "pool_nomination": [
             {"index": item[0], "method": item[1]}
             for item in include_indexes
@@ -645,11 +685,14 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         organized=organized or None,
     )
     # Multi-strength 补齐 when two or more strong signals exist; Fate judges after.
-    completion, reinforced = apply_dual_strength_reinforcement(
-        saved.get("row") or {}, saved.get("session") or session, corpus, question, completion,
-    )
-    if reinforced:
-        organized = _merge_reinforcement_sources(organized, corpus, completion)
+    # Winner 反污染 already selected the path — do not re-open losing probe lines.
+    reinforced = False
+    if not (winner_indexes and early_adj.get("anti_contamination")):
+        completion, reinforced = apply_dual_strength_reinforcement(
+            saved.get("row") or {}, saved.get("session") or session, corpus, question, completion,
+        )
+        if reinforced:
+            organized = _merge_reinforcement_sources(organized, corpus, completion)
     trace["evidence_completion"] = completion
     # Fate is the last authority: unify verify, joint supplement, thought,
     # high-similarity, dual-strength, and 补强, then decide what is emitted.
@@ -680,7 +723,8 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
     )
     fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
     # Weak-but-large-structure: Fate 补齐 after the model thought, then adjudicate.
-    if not reinforced:
+    # Skip when a contested winner path already excludes losing field members.
+    if not reinforced and not (winner_indexes and early_adj.get("anti_contamination")):
         completion, structured = apply_structure_completion(
             saved.get("row") or {}, saved.get("session") or session, corpus, question, completion, fuzzy,
         )

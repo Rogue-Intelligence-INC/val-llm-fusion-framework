@@ -150,17 +150,38 @@ def compare_multi_strength(question, corpus, *, line_signals=None, responses=Non
 
             fate_scores = choice_signals.get("option_fate_scores")
             if not isinstance(fate_scores, dict):
-                fate_scores = fate_option_native_scores(question, choice_options)
+                fate_scores = fate_option_native_scores(
+                    question, choice_options, corpus,
+                )
             energy_field = selection_energy_field(
                 choice_options, corpus, fate_scores=fate_scores, line_responses=responses,
             )
+        # Adaptive: weak-link thesis may name winners; multi_strong_set keeps the
+        # full connected-member set with no label path. Else try modules.
+        selection_winners = list(energy_field.get("winner_indexes") or [])
+        mode = energy_field.get("adjudication_mode")
         for index in energy_field.get("ranked_indexes") or []:
             if type(index) is int and index not in indexes and 0 <= index < len(corpus):
                 indexes.append(index)
+        if not selection_winners and mode != "multi_strong_set":
+            from valhalla_server.pool_nomination import module_as_integrated_energy_field
+
+            module_field = module_as_integrated_energy_field(corpus, responses)
+            if module_field and module_field.get("winner_indexes"):
+                energy_field = module_field
+                selection_winners = list(module_field.get("winner_indexes") or [])
+        using_modules = (energy_field.get("sequence_kind") == "signal_modules")
         winner = energy_field.get("leader_index")
-        winner_indexes = list(energy_field.get("winner_indexes") or ([winner] if type(winner) is int else []))
+        winner_indexes = list(
+            energy_field.get("winner_indexes")
+            or selection_winners
+            or ([winner] if type(winner) is int else [])
+        )
         field_adjudication = {
-            "kind": "selection_option_field",
+            # Modules reuse integrated_energy_field; grounded options keep selection kind.
+            "kind": (
+                "integrated_energy_field" if using_modules else "selection_option_field"
+            ),
             "option_only": True,
             "winner": winner,
             "winner_label": energy_field.get("winner_label"),
@@ -174,8 +195,13 @@ def compare_multi_strength(question, corpus, *, line_signals=None, responses=Non
             "similar_group_ids": list(energy_field.get("similar_group_ids") or []),
             "native_leader": None,
             "corpus_signal_winner": bool(energy_field.get("corpus_signal_winner")),
-            # Option reference path after corpus members; contest when ≥2 groups.
-            "anti_contamination": bool(winner_indexes and (energy_field.get("n_groups") or 0) >= 2),
+            "adjudication_mode": energy_field.get("adjudication_mode"),
+            # 反污染 only on a decisive thesis/module winner path — not on a set.
+            "anti_contamination": bool(
+                winner_indexes
+                and (energy_field.get("n_groups") or 0) >= 2
+                and energy_field.get("adjudication_mode") != "multi_strong_set"
+            ),
         }
     elif structure.get("is_sequence"):
         energy_field = integrated_energy_field(structure, corpus, responses)
@@ -376,7 +402,7 @@ def integrate_official_answer(question, corpus, verification, completion, releas
         }
 
     # Option / corpus field is a selection path: prefer Writer answer on that path.
-    # Do not invent the official answer from winner_label alone.
+    # Never invent / lock the official answer from winner_label alone.
     if selection_field and not similar_groups:
         if winner_fate.get("status") == "answered" and (release.get("answer") or "").strip():
             candidate = (release.get("answer") or "").strip()
@@ -384,6 +410,15 @@ def integrate_official_answer(question, corpus, verification, completion, releas
         elif (release.get("answer") or thought or "").strip():
             candidate = (release.get("answer") or thought or "").strip()
             refined = refined or "selection_path_writer_thought"
+        # Strip a bare path letter that was never Writer content.
+        if (
+            winner_label
+            and candidate
+            and candidate.strip() == str(winner_label).strip()
+            and winner_fate.get("path_hint_used")
+        ):
+            candidate = (thought or "").strip()
+            refined = "selection_rejected_label_lock"
 
     # Membership by standard signal id / source indexes — not word matching.
     release_sources = _as_int_list(release.get("sources"))
