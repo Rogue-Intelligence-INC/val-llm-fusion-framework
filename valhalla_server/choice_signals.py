@@ -5,9 +5,9 @@ from the item (question and evidence). The set is not hardcoded to A-D and
 is not keyed off a fixed "The correct answer is (X)" schema.
 
 Option ↔ corpus membership is Fate connection (claim as probe query), with
-plain token overlap only when unbound. Adjudication is adaptive: structure
-strength when multi-module, else multi-strong set — no hand-tuned floors,
-stems, aliases, or score blends.
+plain token overlap only when unbound. Adjudication and module energy are
+structural contrasts (relative frequency, weak_link×completeness, probe≻org)
+— no hand-tuned floors, stems, aliases, or score blends.
 
 Diagnostic thought/probe packs remain output reference only.
 
@@ -32,8 +32,6 @@ CHOICE_PROBE_MAX_LINES = 12
 CHOICE_PROBE_LINE_CHARS = 360
 CHOICE_PROBE_MAX_TOKENS = 256
 CHOICE_PROBE_TIMEOUT = 50.0
-# Option groups below this mass are uninformative (no body/joint yet).
-SELECTION_GROUP_FLOOR = 1.25
 
 _LATIN = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _STEMS = "甲乙丙丁戊己庚辛壬癸"
@@ -817,7 +815,8 @@ def selection_energy_field(
                 runner_up = group
                 break
     winner_strength = float((winner or {}).get("strength") or 0.0)
-    decisive = bool(winner and winner.get("member_indexes") and winner_strength >= SELECTION_GROUP_FLOOR)
+    # Decisive from positive structural strength + grounded members — no absolute floor.
+    decisive = bool(winner and winner.get("member_indexes") and winner_strength > 0)
     similar = bool(
         decisive and winner and runner_up and groups_highly_similar(winner, runner_up)
     )

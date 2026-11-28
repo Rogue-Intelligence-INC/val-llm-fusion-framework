@@ -2,11 +2,13 @@
 
 Probe scores remain a quality channel. Corpus is partitioned into signal
 modules (``sig_group_``) by structural headers — not by probe-dark spans.
-Each module enters the same write pool; module energy uses completeness ×
-(weak_link floor+gain). Dark-zone rescue is intentionally absent.
+Each module enters the same write pool. Module energy and path membership
+are pure structural contrasts (no hand-tuned floors, gains, or caps).
+Dark-zone rescue is intentionally absent.
 """
 from __future__ import annotations
 
+from collections import Counter
 from math import log1p
 from typing import Any
 
@@ -18,16 +20,6 @@ from valhalla_server.sequence_signals import (
     line_signal_id,
     sequence_include_indexes,
 )
-
-# Structural module headers are short relative to body lines.
-HEADER_MAX_CHARS = 120
-MIN_MODULE_LINES = 8
-FIELD_REPS_PER_MODULE = 4
-FIELD_REPS_CAP = 12
-COMPLETENESS_LINE_WEIGHT = 1.0
-COMPLETENESS_LOG_WEIGHT = 2.0
-WEAK_LINK_FLOOR = 0.25
-WEAK_LINK_GAIN = 1.0
 
 
 def _native_map(responses) -> dict[int, float]:
@@ -49,27 +41,29 @@ def _native_map(responses) -> dict[int, float]:
 def detect_signal_modules(corpus) -> list[tuple[int, int]]:
     """Split corpus into modules at repeated structural headers.
 
-    Multi-document dumps often restart with the same short header line
-    (e.g. ``Analysis of legal article``). That is a module boundary — modules
-    get distinct ``sig_group_`` ids. Without repeated headers, one module.
+    Multi-document dumps often restart with the same header line
+    (e.g. ``Analysis of legal article``). Headers are the *rarest*
+    repeated lines — body spam that repeats many times is not a header.
+    Relative frequency only; no fixed char/gap knobs. Without repeated
+    headers, one module.
     """
     corpus = list(corpus or [])
     n = len(corpus)
     if n == 0:
         return []
+    keys = [(line or "").strip().casefold() for line in corpus]
+    counts = Counter(key for key in keys if key)
+    repeated = [count for count in counts.values() if count >= 2]
+    if not repeated:
+        return [(0, n - 1)]
+    # Rarest repetition pattern → structural header (once per module).
+    header_freq = min(repeated)
+    header_keys = {key for key, count in counts.items() if count == header_freq}
     starts = [0]
-    seen_short: dict[str, int] = {}
-    first = (corpus[0] or "").strip().casefold()
-    if first and len(first) <= HEADER_MAX_CHARS:
-        seen_short[first] = 0
     for index in range(1, n):
-        key = (corpus[index] or "").strip().casefold()
-        if not key or len(key) > HEADER_MAX_CHARS:
-            continue
-        if key in seen_short and index - starts[-1] >= MIN_MODULE_LINES:
+        key = keys[index]
+        if key in header_keys and index > starts[-1] + 1:
             starts.append(index)
-        elif key not in seen_short:
-            seen_short[key] = index
     spans: list[tuple[int, int]] = []
     for offset, start in enumerate(starts):
         end = starts[offset + 1] - 1 if offset + 1 < len(starts) else n - 1
@@ -83,7 +77,7 @@ def structure_complexity_energy(
     corpus,
     native: dict[int, float],
 ) -> dict[str, float]:
-    """Module energy: completeness × (weak_link floor + gain)."""
+    """Module energy: completeness × weak_link (structural ratios only)."""
     start, end = span
     if not corpus or start > end:
         return {
@@ -107,8 +101,8 @@ def structure_complexity_energy(
             probe_sum += score
     connection = min(1.0, n_probe / n)
     weak_link = 1.0 - connection
-    completeness = n * COMPLETENESS_LINE_WEIGHT + log1p(n) * COMPLETENESS_LOG_WEIGHT
-    energy = completeness * (WEAK_LINK_FLOOR + weak_link * WEAK_LINK_GAIN)
+    completeness = float(n) + log1p(n)
+    energy = completeness * weak_link
     return {
         "energy": float(energy),
         "completeness": float(completeness),
@@ -120,17 +114,22 @@ def structure_complexity_energy(
     }
 
 
-def line_signal_energy(index: int, corpus, native: dict[int, float] | None = None) -> float:
-    """Per-line energy: Fate-probe ⊕ organization mass (no even sampling)."""
+def _line_probe(index: int, native: dict[int, float] | None) -> float:
     native = native or {}
     try:
         probe = float(native.get(index, 0.0) or 0.0)
     except (TypeError, ValueError):
-        probe = 0.0
+        return 0.0
     if probe < 0 or probe != probe:
-        probe = 0.0
+        return 0.0
+    return probe
+
+
+def line_signal_energy(index: int, corpus, native: dict[int, float] | None = None) -> float:
+    """Scalar view of probe ⊕ org (additive). Path ranking uses lexicographic order."""
+    probe = _line_probe(index, native)
     org = line_organization_mass(corpus[index] if 0 <= index < len(corpus) else "")
-    return probe * 10.0 + float(org)
+    return probe + float(org)
 
 
 def _module_path_indexes(
@@ -140,21 +139,34 @@ def _module_path_indexes(
     native: dict[int, float] | None = None,
     region_energy: float = 0.0,
 ) -> list[int]:
+    """Path = probe-lit lines ∪ lines at/above mean organization mass in module.
+
+    Ordered lexicographically: probe first, then organization mass. No fixed
+    rep count or energy/N scale.
+    """
+    del region_energy
     start, end = span
     if start > end or not corpus:
         return []
     end = min(end, len(corpus) - 1)
     start = max(0, start)
     native = native or {}
-    rep_n = min(
-        FIELD_REPS_CAP,
-        max(FIELD_REPS_PER_MODULE, int(round(float(region_energy or 0.0) / 15.0))),
+    indexes = list(range(start, end + 1))
+    orgs = {
+        index: float(line_organization_mass(corpus[index] if index < len(corpus) else ""))
+        for index in indexes
+    }
+    mean_org = sum(orgs.values()) / len(orgs) if orgs else 0.0
+    chosen = {
+        index for index in indexes
+        if _line_probe(index, native) > 0 or (mean_org > 0 and orgs[index] >= mean_org)
+    }
+    if not chosen:
+        chosen = set(indexes)
+    return sorted(
+        chosen,
+        key=lambda index: (-_line_probe(index, native), -orgs[index], index),
     )
-    ranked = sorted(
-        range(start, end + 1),
-        key=lambda index: (-line_signal_energy(index, corpus, native), index),
-    )
-    return ranked[:rep_n]
 
 
 def energy_path_indexes(

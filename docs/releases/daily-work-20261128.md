@@ -43,20 +43,22 @@ Official Ask 写成「Fate 选路径 + Writer 做答」；写池改为 **probe �
 |------|------|------|
 | 模块写池峰值 | 7/8 | D: A→B |
 | 连接 hack 历史 | 8/8 | **不可靠** |
-| **清 hack · 保留模块（本轮）** | **7/8** | C✓ D→B；niah/cwe/vt 满 |
+| 清 hack · 保留模块 | 7/8 | C✓ D→B |
+| **旋钮→自然结构（本轮）** | **7/8** | 同分；无 floor/gain/cap |
 
-产物：`output/failed-types-two-each-post-strip-20261128-130501`
+产物：`output/failed-types-two-each-natural-arch-*`
 
 ---
 
 ## 设计 vs hack 对照
 
-| 保留（设计） | 删除（hack） |
-|--------------|--------------|
-| 模块切分 / 能量公式 / FIELD_REPS | OPTION_SIM_FLOOR / Fate connect floor |
-| 单写池 module_signal | stems / aliases / stop / bigram |
-| 自适应 weak_link vs multi_strong_set | Fate↔connect 揉分 |
-| SELECTION_GROUP_FLOOR | member cap 人为截断 |
+| 通用结构行为 | 已删除（hack / 旋钮） |
+|--------------|----------------------|
+| 最稀有重复行切模块 | `HEADER_MAX` / `MIN_MODULE` |
+| `completeness × weak_link` | `WEAK_FLOOR` / `GAIN` / 双权重 |
+| probe ∪ org≥均值；字典序排序 | `FIELD_REPS` / `/15` / `probe×10` |
+| decisive = strength>0 + 成员 | `SELECTION_GROUP_FLOOR` |
+| 单写池 + 自适应裁决 | stems / floors / Fate↔connect 揉分 |
 | label 永不做答 | — |
 
 ---

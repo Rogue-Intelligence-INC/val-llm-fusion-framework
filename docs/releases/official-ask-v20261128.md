@@ -1,8 +1,8 @@
 # Official Ask v20261128 — 模块写池 ⊕ 自适应选项裁决
 
 **Branch:** `feat/mcq-option-signals-temp-joint-strength-20261127`  
-**本轮实测产物:** `output/failed-types-two-each-post-strip-20261128-130501`（本地；`output/` 不入库）  
-**本轮分数 (failed-types two-each):** **7/8**
+**本轮实测产物:** `output/failed-types-two-each-natural-arch-*`（本地；`output/` 不入库）  
+**本轮分数 (failed-types two-each):** **7/8**（自然结构行为；与清连接 hack 后一致）
 
 | Family | Score | 结果 |
 |--------|-------|------|
@@ -83,39 +83,40 @@ flowchart LR
   M2 --> P
 ```
 
-### 3.1 切分规则
+### 3.1 切分规则（相对频率，无字数帽）
 
-- 重复出现的**短标题行**（≤ `HEADER_MAX_CHARS`）且距上一模块起点 ≥ `MIN_MODULE_LINES` → 新模块边界。
-- 无重复标题 → 整库一个模块。
+- **最稀有的重复行** = 模块边界（body spam 高频重复不算标题）。
+- 无重复行 → 整库一个模块。
 - 每个模块独立 `sig_group_`（`field_group_signal_id`）。
 
-### 3.2 模块能量
+### 3.2 模块能量（纯比值）
 
 \[
 \begin{aligned}
 \text{connection} &= \min(1,\ n_{\text{probe}} / n) \\
 \text{weak\_link} &= 1 - \text{connection} \\
-\text{completeness} &= n\cdot W_{\text{line}} + \log(1+n)\cdot W_{\log} \\
-\text{energy} &= \text{completeness} \times (\text{FLOOR} + \text{weak\_link}\times\text{GAIN})
+\text{completeness} &= n + \log(1+n) \\
+\text{energy} &= \text{completeness} \times \text{weak\_link}
 \end{aligned}
 \]
 
-设计含义：**probe 稀疏 + 模块大 → 能量高**（弱连接、高完备 → 优先被路径选中）。这解决「probe 只点亮 China、Ginsburg 整半边被饿死」的问题。
+含义：**probe 稀疏 + 模块大 → 能量高**。无 floor / gain / 双权重。
 
-### 3.3 路径行
+### 3.3 路径行（分布自适应）
 
-- 行能量 = `probe × 10 + organization_mass`（probe 优先，组织质量破平）。
-- 每模块取 top `FIELD_REPS`（可由 `region_energy / 15` 自适应放大，封顶 `FIELD_REPS_CAP`）。
-- **非**均匀抽样。
+- 成员 = **probe 命中 ∪ 组织质量 ≥ 模块均值**。
+- 排序字典序：先 probe，再 organization mass（不混合加权）。
+- 无固定 `FIELD_REPS` / 无 `energy/N` 缩放。
 
-### 3.4 设计常量（属于模块公式，不是选项连接 hack）
+### 3.4 已消解的旋钮 → 结构行为
 
-| 常量 | 用途 |
-|------|------|
-| `HEADER_MAX_CHARS` / `MIN_MODULE_LINES` | 标题切分 |
-| `WEAK_LINK_FLOOR` / `WEAK_LINK_GAIN` | 能量公式 |
-| `COMPLETENESS_*` | 完备度 |
-| `FIELD_REPS_*` | 路径宽度 |
+| 旧旋钮 | 现行为 |
+|--------|--------|
+| `HEADER_MAX` / `MIN_MODULE` | 最稀有重复行 |
+| `WEAK_FLOOR` / `GAIN` / completeness 权重 | `completeness × weak_link` |
+| `FIELD_REPS` / `/15` | probe ∪ org≥均值 |
+| `probe×10` | 字典序 probe≻org |
+| `SELECTION_GROUP_FLOOR` | `strength > 0` 且有成员 |
 
 ---
 
@@ -212,7 +213,8 @@ xychart-beta
 | pool nomination（暗区） | 7/8 | D: A→B |
 | 取消暗区 + 模块信号 | 7/8 | 分模块进池；D 仍 B |
 | 自适应裁决 + 连接 hack（历史） | **8/8** | **不可靠**（人为参数） |
-| **清连接 hack · 保留模块设计（本轮）** | **7/8** | 可靠基线 |
+| 清连接 hack · 保留模块设计 | 7/8 | 可靠基线 |
+| **旋钮→自然结构行为（本轮）** | **7/8** | 分数不变；行为更通用 |
 
 ---
 
