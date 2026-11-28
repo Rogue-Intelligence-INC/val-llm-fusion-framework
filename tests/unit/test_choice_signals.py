@@ -93,11 +93,130 @@ class InferChoiceOptionsTests(unittest.TestCase):
         self.assertEqual(result["options"], ["A", "B", "C", "D"])
         self.assertEqual(result["option_texts"]["B"], "The river froze in March.")
 
+    def test_question_option_bodies_not_overwritten_by_longer_evidence(self):
+        question = (
+            "What information can be drawn from the two documents?\n"
+            "A. Discrimination against women can be seen in the Ethical Principles alone.\n"
+            "B. Ginsberg believes that women are discriminated against by the nation and the law.\n"
+            "C. Legal, moral and ethical factors have led to China not allowing women to freeze eggs.\n"
+            "D. Ginsburg does not support providing maternity leave to women alone"
+        )
+        corpus = [
+            "A. The familiar demand for equal treatment: In the Struck brief, Ginsburg argued "
+            "that mandatory discharge from the military for mothers-to-be enforced a double standard.",
+            "B. The anti-stereotyping principle: Ginsburg’s equal protection argument objected "
+            "to different treatment and traditional stereotypical sex roles.",
+            "C. The anti-subordination principle: The Struck brief characterized the harm of "
+            "government-imposed sex roles in the language of subordination at length.",
+            "D. Ginsburg does not support providing maternity leave to women alone.",
+        ]
+        result = cs.infer_choice_options(question, corpus)
+        self.assertEqual(result["options"], ["A", "B", "C", "D"])
+        self.assertIn("Ethical Principles", result["option_texts"]["A"])
+        self.assertNotIn("Struck brief", result["option_texts"]["A"])
+        self.assertIn("maternity leave", result["option_texts"]["D"])
+
     def test_not_keyed_off_correct_answer_phrase(self):
         # The phrase alone, with no option set, is not enough.
         result = cs.infer_choice_options("The correct answer is (X). What year was the treaty signed?")
         self.assertFalse(result["is_choice"])
         self.assertEqual(result["options"], [])
+
+    def test_selection_builds_option_signal_groups(self):
+        question = (
+            "Which city is the capital?\n"
+            "A. Paris\n"
+            "B. London\n"
+            "C. Berlin\n"
+        )
+        corpus = [
+            "The capital of France is Paris. Paris is the capital city.",
+            "London is a major UK city.",
+            "Berlin is in Germany.",
+        ]
+        collected = cs.collect_official_signals(
+            question=question,
+            corpus=corpus,
+            thought="A",
+            option_fate_scores={"A": 2.4, "B": 0.3, "C": 0.2},
+            llm_probe={
+                "ok": True,
+                "is_choice": True,
+                "options": ["A", "B", "C"],
+                "option_scores": {"A": 0.9, "B": 0.1, "C": 0.1},
+                "leading": "A",
+                "line_scores": {0: 0.9},
+                "supporting_line_ids": [0],
+            },
+        )
+        self.assertTrue(collected["is_choice"])
+        self.assertTrue(collected.get("option_only"))
+        groups = collected.get("option_groups") or []
+        self.assertEqual(len(groups), 3)
+        self.assertTrue(all(g["kind"] == "selection_option" for g in groups))
+        self.assertTrue(all(str(g["signal_id"]).startswith("sig_group_") for g in groups))
+        labels = {g["label"] for g in groups}
+        self.assertEqual(labels, {"A", "B", "C"})
+        field = collected.get("selection_field") or {}
+        self.assertEqual(field.get("n_groups"), 3)
+        self.assertEqual(field.get("winner_label"), "A")
+        self.assertEqual(field.get("winner_indexes"), [0])
+        self.assertFalse(field.get("similar_groups"))
+        self.assertTrue(field.get("option_only"))
+        by_label = {g["label"]: g for g in groups}
+        self.assertEqual(by_label["A"]["fate_native"], 2.4)
+        self.assertEqual(by_label["A"]["member_indexes"], [0])
+
+    def test_selection_uses_fate_native_not_thought_probe(self):
+        """Identified options: Fate-native scores only — no thought/probe/lexical mass."""
+        question = (
+            "Which city is the capital?\n"
+            "A. Paris\n"
+            "B. London\n"
+            "C. Berlin\n"
+        )
+        corpus = [
+            "The capital of France is Paris. Paris is the capital city.",
+            "London is a major UK city.",
+            "Berlin is in Germany.",
+        ]
+        collected = cs.collect_official_signals(
+            question=question,
+            corpus=corpus,
+            thought="B",
+            option_fate_scores={"A": 3.0, "B": 0.2, "C": 0.1},
+            llm_probe={
+                "ok": True,
+                "is_choice": True,
+                "options": ["A", "B", "C"],
+                "option_scores": {"A": 0.05, "B": 0.95, "C": 0.05},
+                "leading": "B",
+                "line_scores": {1: 0.9},
+                "supporting_line_ids": [1],
+            },
+        )
+        field = collected.get("selection_field") or {}
+        self.assertEqual(field.get("winner_label"), "A")
+        self.assertIsNone(collected.get("conflict_reason"))
+        self.assertEqual(collected.get("strengthen_indexes"), [])
+        for group in collected.get("option_groups") or []:
+            self.assertNotIn("llm", group)
+            self.assertNotIn("joint", group)
+            self.assertNotIn("exclusive_hits", group)
+            self.assertNotIn("boost", group)
+            self.assertIn("fate_native", group)
+
+    def test_selection_without_fate_scores_does_not_invent_winner(self):
+        question = "Pick one:\nA. Red\nB. Blue\n"
+        collected = cs.collect_official_signals(
+            question=question, corpus=["unrelated"], option_fate_scores={},
+        )
+        field = collected.get("selection_field") or {}
+        self.assertTrue(collected.get("option_only"))
+        self.assertIsNone(field.get("winner_label"))
+        # No Fate scores and no grounded option members → no invented winner.
+        self.assertFalse(field.get("decisive"))
+        self.assertEqual(field.get("winner_indexes") or [], [])
 
 
 class JointSignalTests(unittest.TestCase):
@@ -165,7 +284,9 @@ class JointSignalTests(unittest.TestCase):
         try:
             question = "True or false: the code is 42."
             corpus = ["The special magic number is 42.", "Unrelated weather notes."]
-            collected = cs.collect_official_signals(question=question, corpus=corpus)
+            collected = cs.collect_official_signals(
+                question=question, corpus=corpus, responses={0: 2.0},
+            )
             self.assertTrue(collected["is_choice"])
             self.assertEqual(collected["options"]["options"], ["true", "false"])
             self.assertTrue(collected["joint_signal_strengthen"])
@@ -196,7 +317,7 @@ class OfficialDecisionGateTests(unittest.TestCase):
         payload.update(overrides)
         return payload
 
-    def test_unverified_stays_abstain_even_with_strong_joint(self):
+    def test_joint_strengthen_does_not_block_fate_integration(self):
         from valhalla_server.fate_coverage import decide_official_output
         out = decide_official_output(
             "Answer yes or no. Is the code 42?",
@@ -207,13 +328,13 @@ class OfficialDecisionGateTests(unittest.TestCase):
             require_complete_verification=True,
             choice_signals=self._signals(),
         )
-        self.assertEqual(out["decision"], "abstain")
-        self.assertEqual(out["reason"], "one_or_more_facets_unverified")
-        self.assertEqual(out["answer"], "")
+        # Fate integrates a determinate thought/release; joint strengthen is not a gate.
+        self.assertEqual(out["decision"], "answer")
+        self.assertEqual(out["answer"], "yes")
         self.assertIn("joint_signal_strength", out)
         self.assertTrue(out["joint_signal_strength"]["joint_signal_strengthen"])
 
-    def test_conflict_abstains_only_after_verification_passes(self):
+    def test_choice_conflict_does_not_withhold_alone_after_verification(self):
         from valhalla_server.fate_coverage import decide_official_output
         signals = self._signals(
             conflict_reason="choice_option_signal_conflict",
@@ -228,10 +349,11 @@ class OfficialDecisionGateTests(unittest.TestCase):
             require_complete_verification=True,
             choice_signals=signals,
         )
-        self.assertEqual(out["decision"], "abstain")
-        self.assertEqual(out["reason"], "choice_option_signal_conflict")
-        self.assertEqual(out["answer"], "")
+        # Fate-only release: choice/fuzzy conflict is diagnostic, not a withhold.
+        self.assertEqual(out["decision"], "answer")
+        self.assertEqual(out["answer"], "yes")
         self.assertEqual(out["choice_signals"]["options"], ["yes", "no"])
+        self.assertEqual(out["choice_signals"].get("conflict_reason"), "choice_option_signal_conflict")
 
 
 if __name__ == "__main__":

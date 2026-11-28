@@ -92,12 +92,20 @@ PORT = int(os.environ.get("VALHALLA_SERVER_PORT", "8780"))
 # Legacy single operator key. Maps to tenant "default" with admin rights.
 API_KEY = os.environ.get("VALHALLA_SERVER_KEY", "").strip()
 
+# Fitted mode is an experimental external signal formula; no decoder required.
+ANSWER_POLICY = os.environ.get("VALHALLA_ANSWER_POLICY", "strict").strip()
+FATE_SIGNAL_MODEL = _path("VALHALLA_FATE_SIGNAL_MODEL", ROOT / "valhalla_server" / "models" / "fate_signal_v1.json")
+
 # Automated model processing (modelops): decode-head toolchain.
 LLAMA_BIN = _path("VALHALLA_LLAMA_BIN", ROOT / "tools" / "llama.cpp")
 LLAMA_SRC = _path("VALHALLA_LLAMA_SRC", ROOT / "tools" / "llama-src")
 DECODE_HEADS = DATA / "decode_heads.json"
 HEAD_HOST = os.environ.get("VALHALLA_HEAD_HOST", "127.0.0.1")
 HEAD_PORT = int(os.environ.get("VALHALLA_HEAD_PORT", "18080"))
+# Official evidence LM attachment is valhalla_server.model_binding
+# (VALHALLA_MODEL + VALHALLA_MODEL_BASE_URL, or bind()). See
+# docs/MODEL_BINDING.md. HEAD_HOST/PORT and LLAMA_* remain modelops
+# tooling only; they are not the official path surface.
 
 # Media encoders (multimodal ingest).
 SD_PY = _path("VALHALLA_SD_PY", ROOT / "models" / ".venv-sd" / "Scripts" / "python.exe")

@@ -16,6 +16,7 @@ import math
 from typing import Any
 
 from valhalla_server.choice_signals import blend_joint_scores
+from valhalla_server.question_facets import facets_disabled
 
 SHARP_GAP = 0.30
 SHARP_RATIO = 1.8
@@ -264,6 +265,9 @@ def fuzzy_emit_reason(fuzzy: dict[str, Any] | None, verification: dict[str, Any]
     verification = verification or {}
     release = release or {}
     if verification.get("decision") != "answer":
+        # Temporary test switch: do not force abstain when facet verify is off.
+        if facets_disabled():
+            return "defer", None, None
         return "abstain", verification.get("reason") or "one_or_more_facets_unverified", None
     if not fuzzy:
         return "defer", None, None

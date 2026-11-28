@@ -68,6 +68,9 @@ def start(lm_model_dir: str) -> bool:
             **os.environ,
             "VALHALLA_LM_MODEL": lm_model_dir,
             "VALHALLA_DYNAMIC_CORPUS_FRAGMENTS": "1",
+            "VALHALLA_QA_PASSIVE_FATE": os.environ.get("VALHALLA_QA_PASSIVE_FATE", "1"),
+            "VALHALLA_FATE_PULSE_SCOPE": os.environ.get("VALHALLA_FATE_PULSE_SCOPE", "segment"),
+            "VALHALLA_NATIVE_CONFLICT_GATE": os.environ.get("VALHALLA_NATIVE_CONFLICT_GATE", "1"),
             # Bundling (fate_link): measured 40 -> 5 fragments, wire -20%,
             # QA unchanged (tests/measure_fate_link.py). Default group 2
             # only halves the count; 8 is the adopted operating point.

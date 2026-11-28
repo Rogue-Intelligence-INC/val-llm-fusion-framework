@@ -1,0 +1,335 @@
+{
+  "started": "2026-11-28T10:59:04.399426+08:00",
+  "note": "Failed-type replay after multi-strength Fate integration",
+  "families": [
+    "longbench_choice",
+    "niah",
+    "cwe",
+    "vt"
+  ],
+  "per_family": 2,
+  "facets_disabled": false,
+  "multi_strength": true,
+  "binding": {
+    "model": "mistral-24b-valhalla-q4",
+    "base_url": "http://127.0.0.1:18082/v1",
+    "protocol": "openai_compatible",
+    "source": "local",
+    "bound": true
+  },
+  "arm": "official_model_and_fate_only",
+  "benchmark_ingest_cap_lifted": true,
+  "test_timeout_seconds": 600,
+  "test_prompt_budget": 30000,
+  "official_full_benchmark": false,
+  "source_hashes": {
+    "valhalla_server\\evidence.py": "39b5d0b6e15f4c555d44d8c7edb7005771351d404034a8ecb0f62e0154934053",
+    "valhalla_server\\bound_fate.py": "f8bcdf74fb3a839835a4f84c87aeee2bf9f1811cb8be36de83f128424c21c9d3",
+    "valhalla_server\\choice_signals.py": "b7be08e90941542d9b8a8b97b24c179aca4bf86dd828dbdbae2f41d539749fa2",
+    "valhalla_server\\fuzzy_signals.py": "71100580978d84bb48d875386ec4a7fa34cf96bc105b13c640b1ddc0bd779108",
+    "valhalla_server\\evidence_completion.py": "c118a205c0cdd51aae297e367d180361a3191d71c059a8ada3270a305b30ede9",
+    "valhalla_server\\fate_step_correction.py": "2be2954f95996dd647c7bee7eda91183fdab5e68957298a71285c3619d368f52",
+    "valhalla_server\\fate_coverage.py": "a564e6a3b0a63554c6495cfbeda46730c6c4e2ffc7fff8822483ba99a6823824"
+  },
+  "items": [
+    {
+      "id": "66ec356a821e116aacb1c22b",
+      "group": "choice",
+      "family": "longbench_choice",
+      "gold": "C",
+      "input_sha256": "f7e1b2152bc9b2fadf817590c41a9fd7e826816936cb5c5322c4dcb1fe97dda5",
+      "domain": "Multi-Document QA",
+      "status": "completed",
+      "answer": "C",
+      "decision": "answer",
+      "reason": "fate_integrated_answer",
+      "model_thought": "C",
+      "citations": 2,
+      "fuzzy_readout": false,
+      "field_reasons": null,
+      "answer_label": "C",
+      "thought_label": "C",
+      "strict_label_correct": true,
+      "seconds": 99.342,
+      "actual_calls": 9,
+      "reported_tokens": {
+        "prompt_tokens": 31363,
+        "completion_tokens": 1931,
+        "total_tokens": 33294
+      }
+    },
+    {
+      "id": "66f2e0bc821e116aacb2bf37",
+      "group": "choice",
+      "family": "longbench_choice",
+      "gold": "D",
+      "input_sha256": "78dfa60fcea07476893ed2779f9a7905c4cce281b6aef7fedc4a9dc859cebd7f",
+      "domain": "Multi-Document QA",
+      "status": "completed",
+      "answer": "B",
+      "decision": "answer",
+      "reason": "fate_integrated_answer",
+      "model_thought": "B",
+      "citations": 3,
+      "fuzzy_readout": false,
+      "field_reasons": null,
+      "answer_label": "B",
+      "thought_label": "B",
+      "strict_label_correct": false,
+      "seconds": 81.162,
+      "actual_calls": 9,
+      "reported_tokens": {
+        "prompt_tokens": 32700,
+        "completion_tokens": 1933,
+        "total_tokens": 34633
+      }
+    },
+    {
+      "id": "32768-niah_single_2-0",
+      "group": "ruler",
+      "family": "niah",
+      "gold": [
+        "5479144"
+      ],
+      "input_sha256": "7eca75435e4a5d128510f3e8b701585123c0c8dc5b281abc6e8b66cdfbdfeaef",
+      "band": 32768,
+      "task": "niah_single_2",
+      "index": 0,
+      "status": "completed",
+      "answer": "5479144",
+      "decision": "answer",
+      "reason": "fate_integrated_answer",
+      "model_thought": "5479144",
+      "citations": 2,
+      "fuzzy_readout": false,
+      "field_reasons": null,
+      "gold_units_recalled": 1,
+      "gold_unit_count": 1,
+      "strict_set_correct": true,
+      "seconds": 134.105,
+      "actual_calls": 10,
+      "reported_tokens": {
+        "prompt_tokens": 164982,
+        "completion_tokens": 227,
+        "total_tokens": 165209
+      }
+    },
+    {
+      "id": "32768-niah_single_2-1",
+      "group": "ruler",
+      "family": "niah",
+      "gold": [
+        "5528972"
+      ],
+      "input_sha256": "3c9267f813d8cd9f4671d25dab9cd04dd85768ea7b4b16d8dd2be4655b8a3fe2",
+      "band": 32768,
+      "task": "niah_single_2",
+      "index": 1,
+      "status": "completed",
+      "answer": "5528972",
+      "decision": "answer",
+      "reason": "fate_integrated_answer",
+      "model_thought": "5528972",
+      "citations": 1,
+      "fuzzy_readout": false,
+      "field_reasons": null,
+      "gold_units_recalled": 1,
+      "gold_unit_count": 1,
+      "strict_set_correct": true,
+      "seconds": 120.889,
+      "actual_calls": 10,
+      "reported_tokens": {
+        "prompt_tokens": 164958,
+        "completion_tokens": 227,
+        "total_tokens": 165185
+      }
+    },
+    {
+      "id": "4096-cwe-0",
+      "group": "ruler",
+      "family": "cwe",
+      "gold": [
+        "ruling",
+        "pioneer",
+        "grade",
+        "sneakers",
+        "profit",
+        "island",
+        "batter",
+        "metallurgist",
+        "unequaled",
+        "retailer"
+      ],
+      "input_sha256": "093d82bae7ea1f31de6fc8553dcc399312c8f2710f7ff406a2db050ac0bcf604",
+      "band": 4096,
+      "task": "cwe",
+      "index": 0,
+      "status": "completed",
+      "answer": "unequaled profit pioneer metallurgist island sneakers retailer grade ruling batter",
+      "decision": "answer",
+      "reason": "fate_integrated_answer",
+      "model_thought": "unequaled profit pioneer metallurgist island sneakers retailer grade ruling batter",
+      "citations": 3,
+      "fuzzy_readout": false,
+      "field_reasons": null,
+      "gold_units_recalled": 10,
+      "gold_unit_count": 10,
+      "strict_set_correct": true,
+      "seconds": 24.382,
+      "actual_calls": 6,
+      "reported_tokens": {
+        "prompt_tokens": 21681,
+        "completion_tokens": 274,
+        "total_tokens": 21955
+      }
+    },
+    {
+      "id": "4096-cwe-1",
+      "group": "ruler",
+      "family": "cwe",
+      "gold": [
+        "show",
+        "bookcase",
+        "world",
+        "bloomer",
+        "measurement",
+        "stew",
+        "stonework",
+        "brain",
+        "pinot",
+        "bra"
+      ],
+      "input_sha256": "b8b74007397d7a15438cb197f44edf7c493f1e04256f58e1134c78d1671945e5",
+      "band": 4096,
+      "task": "cwe",
+      "index": 1,
+      "status": "completed",
+      "answer": "pinot measurement bookcase brain stew bloomer bra world show stonework",
+      "decision": "answer",
+      "reason": "fate_integrated_answer",
+      "model_thought": "pinot",
+      "citations": 3,
+      "fuzzy_readout": false,
+      "field_reasons": null,
+      "gold_units_recalled": 10,
+      "gold_unit_count": 10,
+      "strict_set_correct": true,
+      "seconds": 86.527,
+      "actual_calls": 7,
+      "reported_tokens": {
+        "prompt_tokens": 24511,
+        "completion_tokens": 250,
+        "total_tokens": 24761
+      }
+    },
+    {
+      "id": "4096-vt-0",
+      "group": "ruler",
+      "family": "vt",
+      "gold": [
+        "KDRXW",
+        "XUFUS",
+        "MOXDD",
+        "MNOIT",
+        "LVXLX"
+      ],
+      "input_sha256": "b886c1f09e2bb2ae135d3482f735f650411e7378de216d5357c937a1ce8a0e92",
+      "band": 4096,
+      "task": "vt",
+      "index": 0,
+      "status": "completed",
+      "answer": "KDRXW XUFUS MOXDD MNOIT LVXLX",
+      "decision": "answer",
+      "reason": "fate_integrated_answer",
+      "model_thought": "KDRXW, XUFUS, MOXDD, MNOIT, LVXLX",
+      "citations": 11,
+      "fuzzy_readout": false,
+      "field_reasons": null,
+      "gold_units_recalled": 5,
+      "gold_unit_count": 5,
+      "strict_set_correct": true,
+      "seconds": 154.576,
+      "actual_calls": 6,
+      "reported_tokens": {
+        "prompt_tokens": 16177,
+        "completion_tokens": 3097,
+        "total_tokens": 19274
+      }
+    },
+    {
+      "id": "4096-vt-1",
+      "group": "ruler",
+      "family": "vt",
+      "gold": [
+        "FKIMB",
+        "VKUYA",
+        "WOMYH",
+        "KXVNT",
+        "UXMHM"
+      ],
+      "input_sha256": "ed7c9c779db932308a3a51d8ddb509eb1f4869ddf9f255f169cbf170dfe90b1c",
+      "band": 4096,
+      "task": "vt",
+      "index": 1,
+      "status": "completed",
+      "answer": "FKIMB VKUYA WOMYH KXVNT UXMHM",
+      "decision": "answer",
+      "reason": "fate_integrated_answer",
+      "model_thought": "XZN XPR CLW EGI LIW",
+      "citations": 11,
+      "fuzzy_readout": false,
+      "field_reasons": null,
+      "gold_units_recalled": 5,
+      "gold_unit_count": 5,
+      "strict_set_correct": true,
+      "seconds": 70.336,
+      "actual_calls": 6,
+      "reported_tokens": {
+        "prompt_tokens": 16481,
+        "completion_tokens": 3078,
+        "total_tokens": 19559
+      }
+    }
+  ],
+  "actual_calls": 63,
+  "completed_calls": 63,
+  "error_calls": 0,
+  "reported_tokens": {
+    "prompt_tokens": 472853,
+    "completion_tokens": 11017,
+    "total_tokens": 483870
+  },
+  "calls_by_policy": {
+    "fate_bound_probe": 33,
+    "joint_choice_signals": 2,
+    "evidence_completion": 15,
+    "evidence_model_hybrid": 13
+  },
+  "by_family": {
+    "longbench_choice": {
+      "n": 2,
+      "correct": 1,
+      "completed": 2,
+      "error": 0
+    },
+    "niah": {
+      "n": 2,
+      "correct": 2,
+      "completed": 2,
+      "error": 0
+    },
+    "cwe": {
+      "n": 2,
+      "correct": 2,
+      "completed": 2,
+      "error": 0
+    },
+    "vt": {
+      "n": 2,
+      "correct": 2,
+      "completed": 2,
+      "error": 0
+    }
+  },
+  "ended": "2026-11-28T11:11:55.724413+08:00"
+}

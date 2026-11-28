@@ -22,3 +22,11 @@ runtime/*.enc
 *.db
 *.db-wal
 *.db-shm
+
+# Complete synthetic evaluation traces/checkpoints are local artifacts.
+tests/validation_runs/
+# Local benchmark / failed-types dumps (GBs). Version notes live under docs/releases/.
+output/
+# One-off local debug scripts
+_*.py
+tools/_wpart*.py

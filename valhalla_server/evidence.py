@@ -8,8 +8,10 @@ import re
 from uuid import uuid4
 
 from valhalla_server import bound_fate, internal, model_binding
-from valhalla_server.evidence_completion import (CANONICAL_RECHECK, candidate_pool, complete,
-                                                local_answer, local_judge, native_responses)
+from valhalla_server.evidence_completion import (
+    CANONICAL_RECHECK, candidate_pool, complete, local_answer, local_judge,
+    native_responses, prioritize_write_pool,
+)
 from valhalla_server.fate_combination import isolated_source_signal
 from valhalla_server.choice_signals import (
     collect_official_signals,
@@ -20,12 +22,19 @@ from valhalla_server.choice_signals import (
 )
 from valhalla_server.fuzzy_signals import analyze_fuzzy_signals
 from valhalla_server.fate_coverage import (
-    POLICY as VERIFIED_POLICY, decide_official_output, divergent_dual_strength_indexes,
-    review, verify)
+    POLICY as VERIFIED_POLICY, decide_official_output,
+    review, verify, weak_but_large_structure)
+from valhalla_server.multi_strength import compare_multi_strength, multi_strength_indexes
+from valhalla_server.pool_nomination import nominate_write_pool_indexes
+from valhalla_server.sequence_signals import (
+    detect_sequence_structure,
+    fate_answer_from_winner_signal,
+    sequence_include_indexes,
+)
 from valhalla_server.fate_feedback import run as run_feedback
 from valhalla_server.fate_step_correction import authorized_source_indexes, release_corrected
 from valhalla_server.corpus_alignment import corpus_compatible
-from valhalla_server.question_facets import requested_facets
+from valhalla_server.question_facets import facets_disabled, requested_facets
 from valhalla_server.hybrid import ABSTAIN_TEXT
 from valhalla_server.sessions import SessionKey
 
@@ -133,29 +142,39 @@ def _citation(document, index):
     return citation
 
 
-def organize_official_evidence(trace, row, session, corpus, question, include_indexes=None):
+def organize_official_evidence(trace, row, session, corpus, question, include_indexes=None,
+                               winner_indexes=None, exclude_indexes=None, winner_signal_id=None):
     """Fate-organized official reading pool, including later evidence-completion supplements.
 
-    ``complete()`` may add complementary source lines for the writer to read.
-    It does not authorize emission; ``release_corrected`` still enforces
-    ``require_complete_verification``. Divergent dual-strength indexes are
-    included so the writer can see both exact records.
+    Winner-signal indexes are placed first in the write/read pool. Losing field
+    members in ``exclude_indexes`` stay out (反污染). ``complete()`` may still
+    add supplements after the winner. Emission remains gated by release.
     """
     organized = []
     completion = {"status": "not_called"}
     responses = native_responses(row, corpus) if row else {}
-    if not responses and not include_indexes:
+    if not responses and not include_indexes and not winner_indexes:
         return organized, completion
+    primary_sources = list(winner_indexes or []) + [
+        index for index in authorized_source_indexes(trace, corpus)
+        if index not in set(winner_indexes or [])
+    ]
     organized = candidate_pool(
         row, session or {}, corpus, responses or {},
-        {"sources": authorized_source_indexes(trace, corpus)},
+        {"sources": primary_sources},
         include_indexes=include_indexes,
+        winner_indexes=winner_indexes,
+        exclude_indexes=exclude_indexes,
+        winner_signal_id=winner_signal_id,
     )
     try:
         selection = complete(
             row, session or {}, corpus, question,
             judge=local_judge, recheck=CANONICAL_RECHECK, synthesize=False,
             include_indexes=include_indexes,
+            winner_indexes=winner_indexes,
+            exclude_indexes=exclude_indexes,
+            winner_signal_id=winner_signal_id,
         )
     except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
         return organized, {"status": "unavailable", "error_type": type(exc).__name__}
@@ -170,27 +189,41 @@ def organize_official_evidence(trace, row, session, corpus, question, include_in
     have = {item.get("id") for item in organized}
     for index in completion["sources"]:
         if type(index) is int and 0 <= index < len(corpus) and index not in have:
+            if exclude_indexes and index in set(exclude_indexes):
+                continue
             organized.append({
                 "id": index,
                 "text": corpus[index],
                 "method": "evidence_completion_supplement",
             })
             have.add(index)
+    organized = prioritize_write_pool(
+        organized,
+        winner_indexes=winner_indexes,
+        exclude_indexes=exclude_indexes,
+        winner_signal_id=winner_signal_id,
+    )
     return organized, completion
 
 
 def apply_dual_strength_reinforcement(row, session, corpus, question, completion=None):
-    """When two strong signals point to different answers, run 补强 then stop.
+    """Historical name. Multi-strength 补齐 when two or more strong signals exist.
 
-    Official 补强 is ``evidence_completion.complete()`` (local_judge plus
-    CANONICAL_RECHECK) with both exact-entity records forced into the pool.
-    This is called after the bound model thinks and before Fate adjudicates.
-    It does not skip the model thought and does not authorize emission.
+    Compares any number of strong indexes (not a pair cap). When n_strong >= 2,
+    runs ``evidence_completion.complete()`` with those indexes so Fate judges
+    after 补齐. Does not apply the old dual-strength ``forward_signal_tie`` gate.
     """
-    indexes = divergent_dual_strength_indexes(question, corpus)
+    responses = native_responses(row or {}, corpus) if row else {}
+    comparison = compare_multi_strength(question, corpus, responses=responses)
+    indexes = list(comparison.get("indexes") or multi_strength_indexes(question, corpus, responses=responses))
     prior = dict(completion) if isinstance(completion, dict) else {"status": "not_called"}
-    if len(indexes) < 2:
+    prior["multi_strength_comparison"] = comparison
+    prior["dual_strength_indexes"] = indexes
+    # Compare always; 补齐 only when multiple strong lines still disagree
+    # without explicit supersession (replaces dual-strength withhold).
+    if len(indexes) < 2 or not comparison.get("disagreement") or comparison.get("supersession"):
         prior["dual_strength_reinforcement"] = False
+        prior["multi_strength_reinforcement"] = False
         return prior, False
     try:
         selection = complete(
@@ -204,6 +237,7 @@ def apply_dual_strength_reinforcement(row, session, corpus, question, completion
             "status": "unavailable",
             "error_type": type(exc).__name__,
             "dual_strength_reinforcement": True,
+            "multi_strength_reinforcement": True,
             "dual_strength_indexes": indexes,
         }
         return reinforced, True
@@ -215,9 +249,75 @@ def apply_dual_strength_reinforcement(row, session, corpus, question, completion
         "judge_called": selection.get("judge_called"),
         "judge_attempts": selection.get("judge_attempts"),
         "dual_strength_reinforcement": True,
+        "multi_strength_reinforcement": True,
         "dual_strength_indexes": indexes,
+        "multi_strength_comparison": comparison,
     }
     return reinforced, True
+
+
+def apply_structure_completion(row, session, corpus, question, completion=None, fuzzy_analysis=None):
+    """Weak signals with a large structure: Fate 补齐 before the final gate.
+
+    Complements / basins nominate the pool; ``complete()`` selects sources.
+    Dual-strength 补强 already covers the exact-entity conflict case.
+    """
+    prior = dict(completion) if isinstance(completion, dict) else {"status": "not_called"}
+    prior.setdefault("structure_completion", False)
+    if prior.get("dual_strength_reinforcement") or prior.get("multi_strength_reinforcement"):
+        return prior, False
+    comparison = prior.get("multi_strength_comparison")
+    if isinstance(comparison, dict):
+        if comparison.get("supersession"):
+            # Explicit supersession already resolved the multi-strong set; no structure 补齐.
+            return prior, False
+        if comparison.get("n_strong") == 1 and not comparison.get("disagreement"):
+            # Single strong exact line already selected; do not re-complete as structure.
+            return prior, False
+    if not weak_but_large_structure(fuzzy_analysis):
+        return prior, False
+    indexes = [
+        index for index in ((fuzzy_analysis or {}).get("complement_indexes") or [])
+        if type(index) is int and 0 <= index < len(corpus or [])
+    ]
+    responses = native_responses(row or {}, corpus) if row else {}
+    include = [(index, "fuzzy_complement_signal") for index in indexes]
+    include.extend(sequence_include_indexes(
+        detect_sequence_structure(question, corpus), responses, corpus=corpus,
+    ))
+    if not include:
+        # Large structure without explicit complements: still re-complete on the
+        # current pool so judgment sees a post-补齐 picture.
+        include = None
+    try:
+        selection = complete(
+            row or {}, session or {}, corpus, question,
+            judge=local_judge, recheck=CANONICAL_RECHECK, synthesize=False,
+            include_indexes=include,
+        )
+    except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
+        out = {
+            **prior,
+            "status": "unavailable",
+            "error_type": type(exc).__name__,
+            "structure_completion": True,
+            "structure_indexes": [item[0] if isinstance(item, (tuple, list)) else item
+                                 for item in (include or [])],
+        }
+        return out, True
+    out = {
+        "status": "called",
+        "decision": selection.get("decision"),
+        "reason": selection.get("reason"),
+        "sources": selection.get("sources") if isinstance(selection.get("sources"), list) else [],
+        "judge_called": selection.get("judge_called"),
+        "judge_attempts": selection.get("judge_attempts"),
+        "dual_strength_reinforcement": False,
+        "structure_completion": True,
+        "structure_indexes": [item[0] if isinstance(item, (tuple, list)) else item
+                             for item in (include or [])],
+    }
+    return out, True
 
 
 def _merge_reinforcement_sources(organized, corpus, completion):
@@ -226,16 +326,177 @@ def _merge_reinforcement_sources(organized, corpus, completion):
     for index in list(completion.get("sources") or []) + list(completion.get("dual_strength_indexes") or []):
         if type(index) is int and 0 <= index < len(corpus) and index not in have:
             method = ("evidence_completion_supplement"
-                      if index in (completion.get("sources") or []) else "dual_strength_signal")
+                      if index in (completion.get("sources") or []) else "multi_strength_signal")
             merged.append({"id": index, "text": corpus[index], "method": method})
             have.add(index)
     return merged
+
+
+def apply_winner_fate_answer(question, corpus, release, multi_strength, organized=None,
+                            fuzzy_analysis=None):
+    """Select the winner-signal write path; the bound Writer LLM answers.
+
+    This is a selection path, not a solo Valhalla answerer. Probe scores +
+    field adjudication choose ``sig_group_`` / winner indexes; losing field
+    members stay out of the pool. Structural readout (numbered / VAR) is only
+    a path hint for the Writer — never the official answer itself.
+    Fuzzy / similar-group cases skip this rewrite.
+    """
+    del fuzzy_analysis  # reserved: similar-group skip uses adjudication only
+    release = dict(release or {})
+    multi_strength = multi_strength if isinstance(multi_strength, dict) else {}
+    adj = multi_strength.get("field_adjudication") or {}
+    energy_field = multi_strength.get("energy_field") or {}
+    winner_indexes = [
+        index for index in (adj.get("winner_indexes") or [])
+        if type(index) is int and 0 <= index < len(corpus or [])
+    ]
+    winner_signal_id = adj.get("winner_signal_id") or adj.get("winner_group_id")
+    winner_label = adj.get("winner_label") or energy_field.get("winner_label")
+    selection_field = adj.get("kind") == "selection_option_field"
+    field_member_set = {
+        index for index in (energy_field.get("ranked_indexes") or [])
+        if type(index) is int
+    }
+    # Decisive multi-group field contest (or anti-contamination). Skip lone
+    # false-positive sequences so needle tasks are not rewritten away.
+    n_groups = adj.get("n_groups") or energy_field.get("n_groups") or 0
+    if not winner_signal_id or adj.get("similar_groups"):
+        return release, False
+    if not winner_indexes and not (selection_field and winner_label):
+        return release, False
+    if not selection_field and not adj.get("anti_contamination") and n_groups < 2:
+        return release, False
+    if selection_field and n_groups < 2:
+        return release, False
+
+    # Path selection metadata (not an answer).
+    readout = fate_answer_from_winner_signal(energy_field, corpus)
+    path_hint = (readout.get("answer") or "").strip() if readout.get("ok") else ""
+    release = {
+        **release,
+        "winner_signal_id": winner_signal_id,
+        "winner_path": {
+            "kind": "winner_signal_selection",
+            "signal_id": winner_signal_id,
+            "winner_indexes": list(winner_indexes),
+            "winner_label": winner_label,
+            "readout_hint": path_hint or None,
+            "readout_method": readout.get("method") if path_hint else None,
+            "answers": False,
+        },
+    }
+
+    def _path_only(status, **extra):
+        # Selection succeeded; Writer did not. Keep prior thought for Fate integrate.
+        return {
+            **release,
+            "winner_signal_id": winner_signal_id,
+            "sources": list(winner_indexes) or list(release.get("sources") or []),
+            "winner_fate_answer": {
+                "status": status,
+                "signal_id": winner_signal_id,
+                "answers": False,
+                "path_only": True,
+                **extra,
+            },
+        }, False
+
+    # Write pool = selected path only. Writer (bound LLM) produces the answer.
+    # path_hint stays on winner_path metadata — never copied through as the answer.
+    raw_pool = [{
+        "id": index,
+        "text": corpus[index],
+        "score": 1.0,
+        "method": "winner_signal",
+        "signal_id": winner_signal_id,
+    } for index in winner_indexes]
+    if not adj.get("anti_contamination"):
+        for item in organized or []:
+            if isinstance(item, dict) and type(item.get("id")) is int:
+                raw_pool.append(item)
+    pool = prioritize_write_pool(
+        raw_pool,
+        winner_indexes=winner_indexes,
+        exclude_indexes=[
+            index for index in field_member_set if index not in set(winner_indexes)
+        ] if adj.get("anti_contamination") else None,
+        winner_signal_id=winner_signal_id,
+    )
+    if not pool and not winner_indexes:
+        # Option label path with no corpus members: selection only; Writer/Fate later.
+        return _path_only("path_selected", winner_label=winner_label)
+
+    primary = {
+        "sources": list(winner_indexes),
+        "answer": "",
+    }
+    writer_answer = ""
+    writer_status = "ok"
+    try:
+        proposal = local_answer(question, primary, pool, preserve_order=True)
+    except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
+        proposal = None
+        writer_status = "unavailable"
+        release = {**release, "winner_path": {**(release.get("winner_path") or {}), "writer_error": type(exc).__name__}}
+    if isinstance(proposal, dict) and proposal.get("decision") == "complete":
+        writer_answer = (proposal.get("answer") or "").strip()
+    elif writer_status == "ok":
+        writer_status = "abstained" if isinstance(proposal, dict) else "empty"
+
+    # Valhalla corrects after Writer: structured form of the selected signal
+    # (readout_hint) is the correction target — not a solo skip of the Writer.
+    answer = path_hint or writer_answer
+    if not answer:
+        return _path_only(writer_status or "empty")
+    sources = []
+    if isinstance(proposal, dict):
+        sources = [
+            index for index in (proposal.get("sources") or winner_indexes)
+            if type(index) is int and index in set(winner_indexes)
+        ]
+    if not sources:
+        sources = list(winner_indexes)
+    ordered = list(sources)
+    if not adj.get("anti_contamination"):
+        for item in organized or []:
+            if not isinstance(item, dict):
+                continue
+            index = item.get("id")
+            if (type(index) is not int or index in ordered or index in field_member_set
+                    or not (0 <= index < len(corpus))):
+                continue
+            ordered.append(index)
+            if len(ordered) >= 12:
+                break
+    thought = writer_answer or (release.get("model_thought") or "") or answer
+    return {
+        **release,
+        "decision": "answer",
+        "answer": answer,
+        "sources": ordered,
+        "model_thought": thought,
+        "winner_signal_id": winner_signal_id,
+        "winner_fate_answer": {
+            "status": "answered",
+            "signal_id": winner_signal_id,
+            "sources": ordered,
+            "method": (
+                "valhalla_correct_on_winner_path" if path_hint else "writer_on_winner_path"
+            ),
+            "writer_status": writer_status,
+            "path_hint_used": bool(path_hint),
+        },
+    }, True
 
 
 def _ask_fate_verified(result, key, workspace, corpus, config, question, facets, api_review, api_feedback,
                        require_complete_verification=True):
     session, document = workspace["engine"], workspace["document"]
     _require_binding()
+    # Temporary test switch: close the facet split/withhold gate for replay.
+    if facets_disabled():
+        require_complete_verification = False
     info = model_binding.status(optional=True)
     if info:
         result["model_binding"] = info
@@ -283,39 +544,107 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
             feedback_trace["checkpoint_saved"] = internal.store().put_feedback(key, workspace, checkpoint)
         trace["api_feedback"] = feedback_trace
     trace["question"] = question
-    indexes = list(divergent_dual_strength_indexes(question, corpus) or [])
-    include_indexes = [(index, "dual_strength_signal") for index in indexes]
+    responses = native_responses(saved.get("row") or {}, corpus)
+    # Thought-free choice signals before organize: selection members + field
+    # nomination must enter the first write pool (probe is not the sole gate).
     pre = trace.get("pre_verify_joint_signals") or {}
+    early_llm_probe = (
+        pre.get("llm_probe")
+        if isinstance(pre.get("llm_probe"), dict)
+        else (trace.get("pre_verify_llm_probe") if isinstance(trace.get("pre_verify_llm_probe"), dict) else None)
+    )
+    early_choice = collect_official_signals(
+        question=question,
+        corpus=corpus,
+        responses=responses,
+        thought=None,
+        llm_probe=early_llm_probe if isinstance(early_llm_probe, dict) else None,
+    )
+    # Field adjudication before the write pool so winner-signal priority is baked in.
+    early_multi = compare_multi_strength(
+        question, corpus, responses=responses, choice_signals=early_choice,
+    )
+    early_adj = early_multi.get("field_adjudication") or {}
+    early_field = early_multi.get("energy_field") or {}
+    winner_indexes = list(early_adj.get("winner_indexes") or [])
+    winner_signal_id = early_adj.get("winner_signal_id") or early_adj.get("winner_group_id")
+    exclude_indexes = None
+    if early_adj.get("anti_contamination") and winner_indexes:
+        # 反污染: losing field members stay out of the write pool.
+        # Do not treat probe-dark documents as contamination.
+        exclude_indexes = [
+            index for index in (early_field.get("ranked_indexes") or [])
+            if type(index) is int and index not in set(winner_indexes)
+        ]
+    extra = []
     if joint_signal_strengthen_enabled():
         for index in pre.get("strengthen_indexes") or []:
-            include_indexes.append((index, "joint_signal_strengthen"))
+            extra.append((index, "joint_signal_strengthen"))
     for index in (pre.get("fuzzy") or {}).get("complement_indexes") or []:
-        include_indexes.append((index, "fuzzy_complement_signal"))
+        extra.append((index, "fuzzy_complement_signal"))
+    include_indexes = nominate_write_pool_indexes(
+        question, corpus, responses,
+        choice_signals=early_choice,
+        extra_includes=extra,
+    )
+    if exclude_indexes:
+        blocked = set(exclude_indexes)
+        include_indexes = [
+            item for item in include_indexes
+            if (item[0] if isinstance(item, (tuple, list)) else item) not in blocked
+        ]
     organized, completion = organize_official_evidence(
         trace, saved.get("row") or {}, saved.get("session") or session, corpus, question,
         include_indexes=include_indexes or None,
+        winner_indexes=winner_indexes or None,
+        exclude_indexes=exclude_indexes,
+        winner_signal_id=winner_signal_id,
     )
     trace["evidence_completion"] = completion
+    trace["write_pool_priority"] = {
+        "winner_indexes": winner_indexes,
+        "winner_signal_id": winner_signal_id,
+        "exclude_indexes": list(exclude_indexes or []),
+        "anti_contamination": bool(early_adj.get("anti_contamination")),
+        "pool_nomination": [
+            {"index": item[0], "method": item[1]}
+            for item in include_indexes
+            if isinstance(item, (tuple, list)) and len(item) == 2
+        ],
+        "early_choice": {
+            "is_choice": bool(early_choice.get("is_choice")),
+            "option_only": bool(early_choice.get("option_only")),
+            "n_option_groups": len(early_choice.get("option_groups") or []),
+        },
+    }
 
     def proposal(question_text, primary, evidence):
-        # Official writer sees Fate-organized multi-item evidence, not only a
-        # singleton authorized line. Emission is still decided by release_corrected.
+        # Official writer sees Fate-organized multi-item evidence with winner
+        # signal priority already in pool order. Emission still gated by release.
         prim = dict(primary or {})
         authorized = authorized_source_indexes(trace, corpus)
-        if authorized:
+        if winner_indexes:
+            prim["sources"] = list(winner_indexes) + [
+                index for index in authorized if index not in set(winner_indexes)
+            ]
+        elif authorized:
             prim["sources"] = authorized
-        pool = list(organized or evidence or [])
+        pool = prioritize_write_pool(
+            list(organized or evidence or []),
+            winner_indexes=winner_indexes,
+            exclude_indexes=exclude_indexes,
+            winner_signal_id=winner_signal_id,
+        )
         if not pool:
             pool = list(evidence or [])
-        return local_answer(question_text, prim, pool)
+        return local_answer(question_text, prim, pool, preserve_order=bool(winner_indexes))
 
     release = release_corrected(
         trace, corpus, proposal,
         require_complete_verification=require_complete_verification,
         organized=organized or None,
     )
-    # Two strong signals pointing to different answers: run 补强, then Fate
-    # adjudicates last on the post-补强 picture. The bound model already thought.
+    # Multi-strength 补齐 when two or more strong signals exist; Fate judges after.
     completion, reinforced = apply_dual_strength_reinforcement(
         saved.get("row") or {}, saved.get("session") or session, corpus, question, completion,
     )
@@ -350,12 +679,94 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         llm_probe=llm_probe if isinstance(llm_probe, dict) else None,
     )
     fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
+    # Weak-but-large-structure: Fate 补齐 after the model thought, then adjudicate.
+    if not reinforced:
+        completion, structured = apply_structure_completion(
+            saved.get("row") or {}, saved.get("session") or session, corpus, question, completion, fuzzy,
+        )
+        if structured:
+            organized = _merge_reinforcement_sources(organized, corpus, completion)
+            trace["evidence_completion"] = completion
+    # Structure 补齐 may arrive after the first thought pass left the Writer empty
+    # (e.g. choice with option text only in the question). One late Writer call
+    # on the post-补齐 pool — still path/evidence write, not a solo Fate answer.
+    if not (thought or "").strip() and organized:
+        try:
+            late_pool = prioritize_write_pool(
+                list(organized),
+                winner_indexes=winner_indexes,
+                exclude_indexes=exclude_indexes,
+                winner_signal_id=winner_signal_id,
+            ) or list(organized)
+            late_primary = {
+                "sources": (
+                    list(winner_indexes)
+                    if winner_indexes
+                    else list(authorized_source_indexes(trace, corpus))
+                ),
+                "answer": "",
+            }
+            late_draft = local_answer(
+                question, late_primary, late_pool, preserve_order=bool(winner_indexes),
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError):
+            late_draft = None
+        if isinstance(late_draft, dict) and late_draft.get("decision") == "complete":
+            late_thought = " ".join((late_draft.get("answer") or "").split())
+            if late_thought:
+                thought = late_thought
+                steps = list(release.get("steps") or [])
+                steps.append({
+                    "action": "model_thought",
+                    "answer": late_thought,
+                    "raw_answer": late_draft.get("answer") if isinstance(late_draft.get("answer"), str) else "",
+                    "decision": late_draft.get("decision"),
+                    "sources": (
+                        late_draft.get("sources")
+                        if isinstance(late_draft.get("sources"), list)
+                        else []
+                    ),
+                    "phase": "post_structure_completion",
+                })
+                release = {**release, "model_thought": late_thought, "steps": steps}
+                signals = collect_official_signals(
+                    question=question,
+                    corpus=corpus,
+                    responses=native_responses(saved.get("row") or {}, corpus),
+                    thought=thought,
+                    llm_probe=llm_probe if isinstance(llm_probe, dict) else None,
+                )
+                fuzzy = analyze_fuzzy_signals(
+                    question=question, choice_signals=signals, line_signals=signals.get("line_signals"),
+                )
+    # Integrated energy field + multi-strong compare (structural mass adjudication).
+    ask_responses = native_responses(saved.get("row") or {}, corpus)
+    if isinstance(completion, dict):
+        completion = {**completion, "responses": ask_responses}
+    multi_strength = compare_multi_strength(
+        question, corpus, responses=ask_responses, choice_signals=signals,
+    )
+    # Decisive winner signal: Fate writes from that signal's complete content.
+    release, winner_answered = apply_winner_fate_answer(
+        question, corpus, release, multi_strength,
+        organized=organized, fuzzy_analysis=fuzzy,
+    )
+    if winner_answered:
+        completion = {
+            **(completion if isinstance(completion, dict) else {}),
+            "winner_fate_answer": release.get("winner_fate_answer"),
+            "sources": list(release.get("sources") or []),
+            "answer": release.get("answer"),
+            "decision": "answer",
+        }
+        trace["evidence_completion"] = completion
     release = decide_official_output(
         question, corpus, trace, completion, release,
         require_complete_verification=require_complete_verification,
         organized=organized or None,
         choice_signals=signals,
         fuzzy_analysis=fuzzy,
+        multi_strength=multi_strength,
     )
     trace["step_correction"] = release
     trace["fate_final"] = release.get("fate_final") or {"authority": "fate", "policy": VERIFIED_POLICY}

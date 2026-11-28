@@ -7,11 +7,12 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from valhalla_server import config, internal, runtime, tenancy
-from valhalla_server.config import API_KEY, BASE_MODEL, HOST, PORT
+from valhalla_server import answer_policy, config, evidence, internal, model_binding, runtime, tenancy
+from valhalla_server.config import API_KEY, HOST, PORT
 from valhalla_server.sessions import DEFAULT_SESSION, SessionKey, valid_session_id
 from valhalla_server.hybrid import ABSTAIN_TEXT
-from valhalla_server.inference import _materialize
+from valhalla_server.inference import _materialize  # kept as a test hook; official routes must not call it
+from valhalla_server.model_binding import UnboundModelError
 from valhalla_server.pipeline import job_status, list_models, start_pipeline
 
 # Media ingest carries base64 wav/png items; the engine's own limit is
@@ -38,6 +39,13 @@ def configure_gate(new_gate: tenancy.Gate | None) -> None:
     """Swap the auth gate (tests, alternate DB path)."""
     global _gate
     _gate = new_gate
+
+
+ENGINE_ROUTE_DISABLED = (
+    "Official Boost uses one bound model via model_binding and "
+    "/v1/evidence/activate + /v1/evidence/ask. "
+    "This route no longer materializes or starts a vault / 0.5B engine."
+)
 
 
 def _is_admin_path(path: str, prefixes: tuple[str, ...]) -> bool:
@@ -114,6 +122,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if path == "/evidence":
+            raw = (config.ROOT / "valhalla_server" / "evidence_panel.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                             "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path == "/health":
             self._json(200, {"ok": True, "service": "valhalla-server"})
             return
@@ -165,6 +184,9 @@ class Handler(BaseHTTPRequestHandler):
         incoming = self._body()
         if incoming is None:
             return
+        if path in {"/v1/evidence/session", "/v1/evidence/activate", "/v1/evidence/ask"}:
+            self._evidence(path, principal, incoming)
+            return
         if path == "/v1/sessions/delete":
             sid = self._session_id(incoming)
             if sid is None:
@@ -173,18 +195,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "deleted": n, "session_id": sid})
             return
         if path == "/v1/infer":
-            # Raw valhalla-base-v1 passthrough to the internal runtime.
-            try:
-                folder = BASE_MODEL
-                models = list_models()
-                if models:
-                    folder = str(_materialize(models[0]["id"]))
-                if not internal.start(folder):
-                    self._json(503, {"error": "ValhallaBase 运行时没有启动。"})
-                    return
-                self._json(200, internal.infer(incoming))
-            except Exception as exc:  # noqa: BLE001
-                self._json(503, {"error": str(exc)[-300:]})
+            self._json(409, {"error": ENGINE_ROUTE_DISABLED})
             return
         if path == "/v1/modelops":
             # Automated chain: decompose -> Fate -> fusion -> bake -> GGUF
@@ -218,165 +229,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "没有这个解码头。先跑 /v1/modelops。"})
             return
         if path == "/v1/media/ingest":
-            # Multimodal fix (official bridge contract): an item's text +
-            # audio + image are CO-INGESTED into the same fragment; the
-            # engine binds by co-occurrence, not cross-space similarity.
-            # Media bytes are encoded by the repo's DL-front encoder into
-            # the 384-d family the engine expects.
-            import base64
-
-            from valhalla_server import media
-
-            model_id = incoming.get("model") if isinstance(incoming.get("model"), str) and incoming["model"].strip() else ""
-            items_in = incoming.get("items") if isinstance(incoming.get("items"), list) else []
-            if not model_id or not items_in:
-                self._json(400, {"error": "model 与 items 必填。"})
-                return
-            sid = self._session_id(incoming)
-            if sid is None:
-                return
-            skey = SessionKey(principal.tenant, sid, model_id)
-            with internal.session_lock(skey):
-                try:
-                    folder = _materialize(model_id)
-                    if not internal.start(str(folder)):
-                        self._json(503, {"error": "ValhallaBase 运行时没有启动。"})
-                        return
-                    ctx_items = []
-                    for it in items_in:
-                        if not isinstance(it, dict):
-                            continue
-                        item: dict = {}
-                        if isinstance(it.get("text"), str) and it["text"].strip():
-                            item["text"] = it["text"][:500]
-                        af = it.get("audio_features")
-                        if af is None and it.get("audio_b64"):
-                            af = media.encode_bytes(base64.b64decode(it["audio_b64"]), "audio", ".wav")
-                        if isinstance(af, list) and af:
-                            item["audio_features"] = [float(x) for x in af]
-                        imf = it.get("image_features")
-                        if imf is None and it.get("image_b64"):
-                            imf = media.encode_bytes(base64.b64decode(it["image_b64"]), "image", ".png")
-                        if isinstance(imf, list) and imf:
-                            item["image_features"] = [float(x) for x in imf]
-                        if item:
-                            ctx_items.append(item)
-                    cfg = internal.chat_config(str(folder))
-                    session = internal.session_for(skey)
-                    if session:
-                        payload = {"questions": [], "session_extend_only": True,
-                                   "session": session, "append_items": ctx_items,
-                                   "config": cfg}
-                    else:
-                        payload = {"questions": [], "fate_warmup_only": True,
-                                   "context_items": ctx_items, "config": cfg}
-                    body = internal.infer(payload)
-                    internal.keep_session(skey, body.get("session"))
-                    sess = body.get("session") or {}
-                    internal.keep_corpus(skey, list(sess.get("corpus") or []))
-                    registry = internal.media_items(skey) if session else []
-                    line_no = sum(1 for e in registry if e.get("line_index") is not None)
-                    for item in ctx_items:
-                        entry = {"text": item.get("text"),
-                                 "audio_features": item.get("audio_features"),
-                                 "image_features": item.get("image_features"),
-                                 "line_index": None}
-                        if item.get("text"):
-                            entry["line_index"] = line_no
-                            line_no += 1
-                        registry.append(entry)
-                    internal.keep_media_items(skey, registry)
-                    self._json(200, {"ok": True, "model": model_id,
-                                     "items": len(ctx_items),
-                                     "session_lines": len(sess.get("corpus") or []),
-                                     "features": body.get("features")})
-                except Exception as exc:  # noqa: BLE001
-                    self._json(503, {"error": str(exc)[-300:]})
+            self._json(409, {"error": ENGINE_ROUTE_DISABLED})
             return
         if path == "/v1/media/ask":
-            import base64
-
-            from valhalla_server import hybrid, media
-
-            model_id = incoming.get("model") if isinstance(incoming.get("model"), str) and incoming["model"].strip() else ""
-            question = incoming.get("question") if isinstance(incoming.get("question"), str) else ""
-            if not model_id or not question:
-                self._json(400, {"error": "model 与 question 必填。"})
-                return
-            sid = self._session_id(incoming)
-            if sid is None:
-                return
-            skey = SessionKey(principal.tenant, sid, model_id)
-            with internal.session_lock(skey):
-                try:
-                    folder = _materialize(model_id)
-                    if not internal.start(str(folder)):
-                        self._json(503, {"error": "ValhallaBase 运行时没有启动。"})
-                        return
-                    q: dict = {"id": "mq", "text": question[:2000], "score_type": "open"}
-                    af = incoming.get("audio_features")
-                    if af is None and incoming.get("audio_b64"):
-                        af = media.encode_bytes(base64.b64decode(incoming["audio_b64"]), "audio", ".wav")
-                    if isinstance(af, list) and af:
-                        q["audio_features"] = [float(x) for x in af]
-                    imf = incoming.get("image_features")
-                    if imf is None and incoming.get("image_b64"):
-                        imf = media.encode_bytes(base64.b64decode(incoming["image_b64"]), "image", ".png")
-                    if isinstance(imf, list) and imf:
-                        q["image_features"] = [float(x) for x in imf]
-                    # Feature grasp: the engine has no feature->line
-                    # retrieval (fusion forms, line anchor stays textual),
-                    # so a clear encoder-space winner supplies the evidence
-                    # line and the decode head answers from its caption.
-                    registry = internal.media_items(skey)
-                    corpus_now = internal.corpus_lines(skey)
-                    for modality in ("image", "audio"):
-                        feats = q.get(f"{modality}_features")
-                        if not feats:
-                            continue
-                        hit = media.grasp(registry, modality, feats)
-                        if hit is None:
-                            continue
-                        item_no, score = hit
-                        line_idx = registry[item_no].get("line_index")
-                        if not isinstance(line_idx, int) or not (0 <= line_idx < len(corpus_now)):
-                            continue
-                        # Feature grasp answers with the grasped corpus line
-                        # itself (owner policy: the framework answers; the
-                        # transformer does not verbalize or decide).
-                        decoded = corpus_now[line_idx]
-                        if decoded:
-                            self._json(200, {"model": model_id, "answer": decoded,
-                                             "mode": "feature_grasp",
-                                             "grasp": {"item": item_no, "score": round(score, 4),
-                                                       "line_index": line_idx},
-                                             "fog_decision": None,
-                                             "retrieval_corpus_idx": line_idx})
-                            return
-                    session = internal.session_for(skey)
-                    payload = {"questions": [q], "config": internal.chat_config(str(folder)),
-                               "context": []}
-                    if session:
-                        payload["session"] = session
-                    body = internal.infer(payload)
-                    internal.keep_session(skey, body.get("session"))
-                    rows = body.get("rows") or []
-                    row = rows[0] if rows and isinstance(rows[0], dict) else {}
-                    fog = row.get("fog_decision")
-                    fog_kind = fog.get("decision", "") if isinstance(fog, dict) else ""
-                    answer, mode = hybrid.resolve_fate_answer(
-                        fog_kind, str(row.get("answer", "")),
-                        internal.corpus_lines(skey),
-                        row.get("retrieval_corpus_idx"))
-                    self._json(200, {"model": model_id, "answer": answer, "mode": mode,
-                                     "fog_decision": fog,
-                                     "retrieval_corpus_idx": row.get("retrieval_corpus_idx"),
-                                     "native_answer": row.get("answer")})
-                except Exception as exc:  # noqa: BLE001
-                    self._json(503, {"error": str(exc)[-300:]})
+            self._json(409, {"error": ENGINE_ROUTE_DISABLED})
             return
         if path == "/v1/pipeline":
-            model_id = incoming.get("model_id") if isinstance(incoming.get("model_id"), str) and incoming["model_id"].strip() else "unified-core-v1"
+            model_id = incoming.get("model_id") if isinstance(incoming.get("model_id"), str) and incoming["model_id"].strip() else ""
+            if not model_id:
+                self._json(400, {"error": "model_id 必填。官方路径不再默认 unified-core-v1。"})
+                return
             base = incoming.get("base_model") if isinstance(incoming.get("base_model"), str) else ""
             try:
                 strength = float(incoming.get("strength", 0.08))
@@ -387,147 +249,91 @@ class Handler(BaseHTTPRequestHandler):
             job = start_pipeline(model_id.strip(), base.strip(), strength, samples)
             self._json(202, job)
             return
-        model_id = ""
-        if path == "/v1/chat/completions":
-            model_id = incoming.get("model") if isinstance(incoming.get("model"), str) else ""
-        elif path.startswith("/v1/models/") and path.endswith("/chat/completions"):
-            model_id = path[len("/v1/models/"):-len("/chat/completions")].strip("/")
-        if not model_id:
-            self.send_error(404)
+        if path == "/v1/chat/completions" or (
+            path.startswith("/v1/models/") and path.endswith("/chat/completions")
+        ):
+            self._json(409, {"error": ENGINE_ROUTE_DISABLED})
             return
-        messages = incoming.get("messages")
-        if not isinstance(messages, list) or not messages:
-            self._json(400, {"error": "messages 不能为空。"})
-            return
-        cleaned = []
-        for item in messages:
-            if isinstance(item, dict) and isinstance(item.get("content"), str):
-                cleaned.append({"role": str(item.get("role", "user")), "content": item["content"]})
-        if not cleaned:
-            self._json(400, {"error": "messages 格式不对。"})
-            return
-        row = {}
-        text = ""
-        decode_path = ""
-        fog_decision = None
-        fate_telemetry = None
-        try:
-            from valhalla_server.pipeline import model_row
+        self.send_error(404)
+        return
 
-            row = model_row(model_id)
-        except KeyError:
-            self._json(404, {"error": "没有这个模型。先跑 /v1/pipeline。"})
+    def _evidence(self, path: str, principal: tenancy.Principal, incoming: dict) -> None:
+        # Official LM is model_binding only. Do not default to a baked
+        # vault model (unified-core-v1 / valhalla-fused-v1) as the Boost model.
+        # incoming "model" is only a workspace / engine-body label.
+        model = incoming.get("model")
+        if model is None or model == "":
+            model = "workspace"
+        if not isinstance(model, str) or not model or len(model) > 128 or any(c in model for c in "/\\"):
+            self._json(400, {"error": "Invalid model."})
             return
         sid = self._session_id(incoming)
         if sid is None:
             return
-        skey = SessionKey(principal.tenant, sid, model_id)
-        lock = internal.session_lock(skey)
-        lock.acquire()
-        # Newer pattern: ValhallaBase body first, baked LM as decode head.
-        try:
-            folder = _materialize(model_id)
-            if internal.start(str(folder)):
-                question = next((m["content"] for m in reversed(cleaned) if m["role"] == "user"), cleaned[-1]["content"])
-                session = internal.session_for(skey)
-                # Session is keyed by model, but the client resends the
-                # full history each request: fingerprint the context.
-                # Same/appended history -> reuse session, ingest only the
-                # delta. Different history -> drop the stale session so a
-                # new conversation never silently answers from an old
-                # corpus (Fate state follows the session).
-                all_lines = [m["content"][:500] for m in cleaned[:-1]][-12:]
-                ingested = internal.corpus_lines(skey)
-                if session and all_lines[:len(ingested)] == ingested:
-                    context_lines = all_lines[len(ingested):]
-                else:
-                    if session:
-                        internal.drop_session(skey)
-                        session = None
-                    context_lines = all_lines
-                payload = {
-                    "questions": [{"id": "q0", "text": question[:2000], "score_type": "open"}],
-                    "config": internal.chat_config(str(folder)),
-                    "context": context_lines,
-                }
-                if session:
-                    payload["session"] = session
-                body = internal.infer(payload)
-                rows = body.get("rows") or []
-                if rows and isinstance(rows[0], dict):
-                    text = str(rows[0].get("answer", "")).strip()
-                    decode_path = str(rows[0].get("decode_path", ""))
-                    # Fate is the authority on whether to speak: honor FOG.
-                    fog = rows[0].get("fog_decision")
-                    fog_decision = fog
-                    fog_kind = fog.get("decision", "") if isinstance(fog, dict) else ""
-                    # Owner policy: Fate + Valhalla answer; the transformer
-                    # never participates in decisions (no weak-emit override,
-                    # no decode re-judgment). The hybrid resolve() survives
-                    # only as a measured comparison arm in tests.
-                    from valhalla_server import hybrid
+        key = evidence.workspace_key(principal.tenant, sid, model)
+        question = incoming.get("question")
+        if path.endswith("/ask") and (not isinstance(question, str) or not question.strip() or len(question) > 2000):
+            self._json(400, {"error": "Enter a question of 1–2000 characters."})
+            return
+        facets = ()
+        api_review = False
+        api_feedback = None
+        if path.endswith("/ask"):
+            from valhalla_server.fate_bundle import parse_facets
 
-                    resolved, mode = hybrid.resolve_fate_answer(
-                        fog_kind, text, internal.corpus_lines(skey),
-                        rows[0].get("retrieval_corpus_idx"))
-                    text = resolved
-                    decode_path = f"{decode_path}/{mode}"
-                internal.keep_session(skey, body.get("session"))
-                if all_lines:
-                    internal.keep_corpus(skey, all_lines)
-                # Pipeline -> bundle: once a session accumulates enough
-                # seg fragments, link them into chains (fate_link_only).
-                # Measured: fragments -87% at group 8, wire -20%, QA flat.
-                sess_now = internal.session_for(skey)
-                frags = ((sess_now or {}).get("snapshot") or {}).get("fragments") or []
-                if len(frags) >= internal.LINK_MIN_FRAGMENTS:
-                    linked = internal.link_session(
-                        sess_now, internal.chat_config(str(folder)))
-                    if linked:
-                        internal.keep_session(skey, linked)
-                fate_telemetry = body.get("fate_telemetry")
-        except Exception as exc:  # noqa: BLE001
-            sys.stderr.write(f"engine abstain: {type(exc).__name__}: {exc}\n")
-            text = ""
-            decode_path = "engine_error_abstain"
-        finally:
-            lock.release()
-        # Empty or failed engine output is an abstention. Never free-generate.
-        if not text:
-            text = ABSTAIN_TEXT
-            decode_path = decode_path or "empty_abstain"
-        prompt_tokens = sum(tenancy.estimate_tokens(m["content"]) for m in cleaned)
-        completion_tokens = tenancy.estimate_tokens(text)
-        gate().add_tokens(principal, prompt_tokens + completion_tokens)
-        self._json(200, {
-            "id": f"chatcmpl-{model_id}",
-            "object": "chat.completion",
-            "model": model_id,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-            # Estimated (ceil(chars/4)); the framework does not tokenize.
-            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                      "total_tokens": prompt_tokens + completion_tokens},
-            "valhalla": {
-                "format": "valenc1",
-                "protocol": "valhalla-base-v1",
-                "deployment": "valhalla-unified-core-v1",
-                "endpoint": row.get("endpoint"),
-                "decode_path": decode_path,
-                "tenant": principal.tenant,
-                "session_id": sid,
-                "fog_decision": fog_decision,
-                "fate_telemetry": fate_telemetry,
-                "decode_head": "mistral-24b" if "/mistral" in decode_path else "native",
-                "model_fate": (row.get("manifest") or {}).get("model_fate"),
-                "free_multimodal": (row.get("manifest") or {}).get("free_multimodal"),
-            },
-        })
+            try:
+                if incoming.get("answer_policy", evidence.VERIFIED_POLICY) != evidence.VERIFIED_POLICY:
+                    raise ValueError("The only evidence answer_policy is fate_verified.")
+                api_review = incoming.get("api_review", False)
+                if type(api_review) is not bool:
+                    raise ValueError("api_review must be a boolean.")
+                if "api_feedback" in incoming:
+                    api_feedback = incoming["api_feedback"]
+                    if type(api_feedback) is not bool or api_review:
+                        raise ValueError("api_feedback must be a boolean and cannot be combined with api_review.")
+                facets = parse_facets(incoming.get("facets"), question)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+        signal_order = incoming.get("signal_order", False)
+        if path.endswith("/activate"):
+            if type(signal_order) is not bool:
+                self._json(400, {"error": "signal_order must be a boolean."})
+                return
+            try:
+                document = evidence.parse_document(incoming)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+        with internal.session_lock(key):
+            try:
+                if path.endswith("/session"):
+                    result = evidence.status(key)
+                elif path.endswith("/ask") and internal.session_for(key) is None:
+                    result = evidence.ask(key, None, question)
+                elif path.endswith("/activate"):
+                    result = evidence.activate(key, None, document, signal_order=signal_order)
+                else:
+                    result = evidence.ask(key, None, question, facets=facets, api_review=api_review,
+                                          api_feedback=api_feedback)
+            except UnboundModelError as exc:
+                self._json(409, {"error": str(exc)})
+                return
+            except Exception as exc:
+                self.log_error("Evidence request failed: %s", type(exc).__name__)
+                self._json(503, {"error": "The evidence request could not be completed."})
+                return
+        self._json(200, result)
 
 
 def serve() -> None:
     runtime.install_signal_handlers()
+    # Never purge default or old isolated product caches. purge_stale_cache()
+    # no-ops on those paths; a brand-new isolated VALHALLA_CACHE may still be cleaned.
     purged = runtime.purge_stale_cache()
-    if purged["files"] or purged["dirs"] or purged["failed"]:
+    if purged.get("skipped"):
+        print(f"cache purge skipped: {purged.get('reason')} path={config.CACHE}")
+    elif purged["files"] or purged["dirs"] or purged["failed"]:
         print(f"purged stale plaintext cache: files={purged['files']} dirs={purged['dirs']} "
               f"bytes={purged['bytes']} kept={purged['kept']} failed={len(purged['failed'])}")
     g = gate()
@@ -535,14 +341,15 @@ def serve() -> None:
     print(f"auth: {mode}; sessions: {config.SESSION_DB}")
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"valhalla-server http://{HOST}:{PORT}  models=/v1/models  pipeline=POST /v1/pipeline")
-    models = list_models()
-    if models:
-        try:
-            folder = _materialize(models[0]["id"])
-            ok = internal.start(str(folder))
-            print(f"ValhallaBase internal runtime: {'up' if ok else 'unavailable'} (LM head: {models[0]['id']})")
-        except Exception as exc:  # noqa: BLE001
-            print(f"ValhallaBase internal runtime unavailable: {exc}")
+    # Official LM is the bound model. Do not auto-start a baked vault 0.5B.
+    info = model_binding.status(optional=True)
+    if info:
+        print(f"official LM: bound {info.get('model')} at {info.get('base_url')} "
+              "(evidence uses this binding; no vault engine is auto-started)")
+    else:
+        print("official LM: none bound; official evidence will refuse until "
+              "model_binding.bind / bind_local or VALHALLA_MODEL* is set "
+              "(no built-in Boost model is auto-started)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

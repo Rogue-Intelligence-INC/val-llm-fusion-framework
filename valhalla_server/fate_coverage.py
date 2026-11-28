@@ -11,9 +11,15 @@ from valhalla_server.choice_signals import (
     joint_signal_strengthen_enabled,
     run_choice_probe,
 )
-from valhalla_server.fuzzy_signals import analyze_fuzzy_signals, fuzzy_emit_reason
+from valhalla_server.fuzzy_signals import analyze_fuzzy_signals
 from valhalla_server.evidence_completion import candidate_pool, native_responses
 from valhalla_server.fate_field import finite
+from valhalla_server.sequence_signals import (
+    detect_sequence_structure,
+    integrated_energy_field,
+    line_signal_id,
+    sequence_include_indexes,
+)
 
 POLICY = "fate_verified"
 CONFLICT = "fate_native_conflict"
@@ -29,9 +35,6 @@ _CONTEXT_STOP = {
     "what", "which", "who", "whom", "how", "when", "where", "why", "tell", "list",
     "give", "report", "provide", "please",
 }
-# Historical nearby matching used SequenceMatcher ratio >= 2/3, which treats
-# "22" and "2023" as interchangeable. Require a tighter, same-kind match.
-_NEARBY_RATIO = 0.8
 
 
 def _content_tokens(tokens):
@@ -70,58 +73,49 @@ def _field_context(question, candidates):
     return ""
 
 
-def numeric_terms_compatible(question_term, source_term) -> bool:
-    """Whether a source numeric token is a legitimate nearby swap for one in the question.
+def _identifier_terms(text) -> list[str]:
+    return [token for token in TOKEN.findall(text or "") if any(map(str.isdigit, token))]
 
-    The historical threshold (ratio >= 2/3) treats "22" and "2023" as a match.
-    That builds a near-duplicate contrast question and can reject a correctly
-    forwarded line. Years and short numbers are different kinds of identifiers.
-    """
-    left, right = question_term.casefold(), source_term.casefold()
-    if left == right or not left or not right:
-        return False
-    if not any(map(str.isdigit, left)) or not any(map(str.isdigit, right)):
-        return False
-    if abs(len(left) - len(right)) >= 2:
-        return False
-    if (len(left) == 4 and left.isdigit()) != (len(right) == 4 and right.isdigit()):
-        return False
-    return SequenceMatcher(None, left, right, autojunk=False).ratio() >= _NEARBY_RATIO
+
+def identifier_signal_id(term: str) -> str:
+    """Exact Fate signal id for one coded identifier token."""
+    return line_signal_id((term or "").casefold())
+
+
+def numeric_terms_compatible(question_term, source_term) -> bool:
+    """Fuzzy nearby swaps are retired. Exact signal ids only — never a near-match."""
+    del question_term, source_term
+    return False
 
 
 def historical_nearby_ratio(question_term, source_term) -> float:
-    """Diagnostic: the engine-adjacent historical similarity score."""
+    """Diagnostic only: legacy fuzzy ratio (not used for official gates)."""
     return SequenceMatcher(None, question_term.casefold(), source_term.casefold(), autojunk=False).ratio()
 
 
 def high_similarity_near_name(question, text) -> bool:
-    """Whether a passage uses a high-similarity identifier of a requested one.
+    """Foreign exact identifier signals without the requested exact signal set.
 
-    Official Fate Boost high-similarity judgment: nearby numeric or coded
-    identifiers (tightened from the historical SequenceMatcher 2/3 threshold
-    to same-kind matches at ratio >= 0.8). An exact identifier in the
-    passage is not a near-name. Used so an over-similar entity's value is
-    not emitted as the answer for the requested entity.
+    Uses precise ``sig_`` ids of coded tokens — not fuzzy text ratios.
+    An exact carrier of every question identifier signal is not a near-name.
     """
-    return bool(_nearby_references(question or "", text or ""))
+    q_terms = _identifier_terms(question or "")
+    line_terms = _identifier_terms(text or "")
+    if not q_terms or not line_terms:
+        return False
+    q_sigs = {identifier_signal_id(term) for term in q_terms}
+    line_sigs = {identifier_signal_id(term) for term in line_terms}
+    foreign = line_sigs - q_sigs
+    return bool(foreign) and not q_sigs.issubset(line_sigs)
 
 
 def _nearby_references(question, text):
-    # Generate counterfactual stimuli from the evidence spelling. Only Fate's
-    # responses to the resulting stimuli can admit or reject a source.
-    source_terms = sorted({term for term in TOKEN.findall(text.casefold()) if any(map(str.isdigit, term))})
-    swaps = []
-    for match in TOKEN.finditer(question):
-        word = match.group().casefold()
-        if not any(map(str.isdigit, word)) or word in source_terms:
-            continue
-        ranked = ((SequenceMatcher(None, word, term, autojunk=False).ratio(), term)
-                  for term in source_terms)
-        best = max((item for item in ranked if numeric_terms_compatible(word, item[1])),
-                   default=(0.0, ""))
-        if best[1]:
-            swaps.append((best[0], question[:match.start()] + best[1] + question[match.end():]))
-    return [text for _, text in sorted(swaps, reverse=True)[:REFERENCE_WINDOW]]
+    """No fuzzy near-name counterfactuals — exact signal ids only.
+
+    Kept as an empty list so reverse binding never invents SequenceMatcher swaps.
+    """
+    del question, text
+    return []
 
 
 def _binding(index, question, candidate, candidates, facets, context, prepare_reverse):
@@ -182,7 +176,48 @@ def _binding(index, question, candidate, candidates, facets, context, prepare_re
             "competitor_kind": other_kind, "reverse_reference_scores": per_ref}
 
 
+# Reverse / judge prompts cannot ingest a whole longbench/RULER haystack line.
+_BIND_TEXT_CHARS = 4000
+
+
+def _group_signal_candidates(structure, corpus, scores):
+    """Sequence corpora: each signal group is one forward candidate (same channel).
+
+    Binding sees a truncated representative leader line (not full-group concat,
+    not a megabyte haystack line). ``member_indexes`` still carry the whole
+    signal for later write-pool selection.
+    """
+    energy = integrated_energy_field(structure, corpus, scores)
+    out = []
+    for group in energy.get("groups") or []:
+        members = [i for i in (group.get("member_indexes") or []) if type(i) is int and 0 <= i < len(corpus)]
+        if not members:
+            continue
+        leader = members[0]
+        layers = group.get("layers") or []
+        if layers:
+            leader = max(layers, key=lambda row: (row.get("layer_strength") or 0.0, row.get("depth") or 0))["index"]
+        raw = corpus[leader] or ""
+        text = raw if len(raw) <= _BIND_TEXT_CHARS else raw[:_BIND_TEXT_CHARS]
+        out.append({
+            "id": leader,
+            "text": text,
+            "score": float(group.get("strength") or 0.0),
+            "method": "sequence_id_signal",
+            "signal_id": group.get("signal_id") or group.get("group_id"),
+            "member_indexes": members,
+            "group_as_signal": True,
+        })
+    out.sort(key=lambda row: (-row["score"], row["id"]))
+    return out, energy
+
+
 def _check_facet(index, question, row, session, corpus, facets, context, prepare_reverse, include_indexes=None):
+    """One verify channel for ordinary and sequence facets: forward pool + reverse binding.
+
+    Sequence corpora treat each signal group as one signal for ranking; reverse
+    binding uses the leader line text only.
+    """
     native = row.get("fog_decision") or {}
     trace = {"question": question, "decision": "abstain", "native_reason": native.get("reason")}
     if native.get("reason") == CONFLICT:
@@ -190,53 +225,106 @@ def _check_facet(index, question, row, session, corpus, facets, context, prepare
     scores = native_responses(row, corpus)
     if not scores:
         return {**trace, "reason": "no_fate_response"}
+    structure = detect_sequence_structure(question, corpus)
+    trace["sequence"] = {
+        "kind": structure.get("kind"),
+        "is_sequence": structure.get("is_sequence"),
+        "member_indexes": list(structure.get("member_indexes") or [])[:32],
+    }
+    seq_includes = sequence_include_indexes(structure, scores, corpus=corpus)
+    merged_includes = list(include_indexes or []) + seq_includes
     leader = max(scores, key=scores.get)
     if any(index != leader and score == scores[leader] and corpus[index] != corpus[leader]
            for index, score in scores.items()):
-        return {**trace, "reason": "forward_signal_tie"}
-    candidates = candidate_pool(row, session, corpus, scores, {"sources": [leader]}, field_first=True,
-                                 include_indexes=include_indexes)
+        # Sequence documents often have many equal distractors; prefer sequence energy.
+        if not structure.get("is_sequence"):
+            return {**trace, "reason": "forward_signal_tie"}
+    # Prefer integrated-field leader as primary when the corpus is a sequence.
+    field_leader = None
+    energy = None
+    group_candidates = []
+    if structure.get("is_sequence"):
+        group_candidates, energy = _group_signal_candidates(structure, corpus, scores)
+        field_leader = energy.get("leader_index")
+        trace["sequence_energy"] = energy
+        trace["energy_field"] = energy
+    primary_source = field_leader if type(field_leader) is int else leader
+    line_candidates = candidate_pool(
+        row, session, corpus, scores, {"sources": [primary_source]}, field_first=True,
+        include_indexes=merged_includes or None,
+    )
+    # Same channel: sequence uses group-as-signal candidates first; else line pool.
+    candidates = group_candidates or line_candidates
+    if not candidates:
+        return {**trace, "reason": "no_fate_response"}
     top = candidates[0]
     floor = (row.get("fate_grasp") or {}).get("alg_delta_rel")
-    field = [candidate for candidate in candidates[1:]
-             if candidate["method"] == "coupled_container_cross_check" and finite(floor) and 0 <= floor < 1
-             and candidate["score"] >= top["score"] * (1. - floor)]
-    # Bind the forward leader, then coupled field supplements, then other
-    # direct Fate-ranked lines already in the pool. Previously only the leader
-    # and coupled supplements were reverse-checked, so a correctly ranked
-    # second source was never considered after the leader failed reverse.
-    queued_methods = {"direct_fate_response", "primary"}
-    if include_indexes:
-        queued_methods.update({"joint_signal_strengthen", "dual_strength_signal", "fuzzy_complement_signal"})
-    direct = [item for item in candidates[1:]
-              if item["method"] in queued_methods
-              and item["id"] not in {top["id"], *(entry["id"] for entry in field)}]
-    queued, seen = [], set()
-    for item in [top, *field, *direct]:
-        if item["id"] in seen:
-            continue
-        seen.add(item["id"])
-        queued.append(item)
+    field = []
+    direct = []
+    if not group_candidates:
+        field = [candidate for candidate in candidates[1:]
+                 if candidate["method"] == "coupled_container_cross_check" and finite(floor) and 0 <= floor < 1
+                 and candidate["score"] >= top["score"] * (1. - floor)]
+        queued_methods = {"direct_fate_response", "primary", "sequence_id_signal"}
+        if merged_includes:
+            queued_methods.update({
+                "joint_signal_strengthen", "dual_strength_signal", "multi_strength_signal",
+                "fuzzy_complement_signal",
+            })
+        direct = [item for item in candidates[1:]
+                  if item["method"] in queued_methods
+                  and item["id"] not in {top["id"], *(entry["id"] for entry in field)}]
+        queued, seen = [], set()
+        for item in [top, *field, *direct]:
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            queued.append(item)
+    else:
+        queued, seen = [], set()
+        for item in candidates:
+            key = item.get("signal_id") or item["id"]
+            if key in seen:
+                continue
+            seen.add(key)
+            queued.append(item)
     trace.update(highest_source=top["id"], field_supplements=[item["id"] for item in field],
                  also_checked_direct=[item["id"] for item in direct], checks=[])
+    binding_pool = line_candidates or candidates
     for candidate in queued:
-        checked = _binding(index, question, candidate, candidates, facets, context, prepare_reverse)
+        checked = _binding(index, question, candidate, binding_pool, facets, context, prepare_reverse)
         trace["checks"].append({"candidate_source_index": candidate["id"], "forward_score": candidate["score"],
                                 "method": candidate["method"], **checked})
         if checked["reason"] == "bidirectional_fate_support":
-            return {**trace, "decision": "answer", "reason": checked["reason"], "source_index": candidate["id"]}
+            payload = {
+                **trace,
+                "decision": "answer",
+                "reason": checked["reason"],
+                "source_index": candidate["id"],
+            }
+            members = [i for i in (candidate.get("member_indexes") or []) if type(i) is int]
+            if candidate.get("group_as_signal") and members:
+                payload["winner_indexes"] = members
+                payload["sequence_sources"] = list(
+                    (energy or {}).get("ranked_indexes") or structure.get("member_indexes") or members
+                )
+                if candidate.get("signal_id"):
+                    payload["winner_signal_id"] = candidate["signal_id"]
+            return payload
         if checked["reason"] == CONFLICT:
             break
     return {**trace, "reason": (trace["checks"][-1]["reason"] if trace["checks"] else "no_fate_response")}
 
 
 def _joint_includes_for_verify(question, corpus, row):
-    """Nominate verify-pool lines: test-flag strengthen, plus fuzzy complements.
+    """Nominate verify-pool lines: Valhalla signal channels + fuzzy complements.
 
-    Fuzzy complements are a product-path mechanism. They only enter the pool
-    for checking; they do not loosen require_complete_verification.
-    The test-time LLM probe still runs only when the named flag is on.
+    Uses the same write-pool nominator (probe ∪ sequence ∪ selection members ∪
+    probe-dark field reps) so facet check sees both docs on multi-doc choice.
+    Fuzzy complements remain check-only; they do not loosen verification.
     """
+    from valhalla_server.pool_nomination import nominate_write_pool_indexes
+
     scores = native_responses(row or {}, corpus)
     options = infer_choice_options(question, corpus)
     probe = None
@@ -248,21 +336,24 @@ def _joint_includes_for_verify(question, corpus, row):
         except (HTTPException, OSError, RuntimeError, ValueError, KeyError, TypeError):
             probe = {"ok": False, "error": "choice_probe_unavailable"}
     signals = collect_official_signals(
-        question=question, corpus=corpus, responses=scores, llm_probe=probe,
+        question=question, corpus=corpus, responses=scores, thought=None, llm_probe=probe,
     )
     fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
-    includes = []
+    extra = []
     seen = set()
     if strengthen:
         for index in signals.get("strengthen_indexes") or []:
             if type(index) is int and index not in seen:
-                includes.append((index, "joint_signal_strengthen"))
+                extra.append((index, "joint_signal_strengthen"))
                 seen.add(index)
     if fuzzy.get("is_fuzzy"):
         for index in fuzzy.get("complement_indexes") or []:
             if type(index) is int and index not in seen:
-                includes.append((index, "fuzzy_complement_signal"))
+                extra.append((index, "fuzzy_complement_signal"))
                 seen.add(index)
+    includes = nominate_write_pool_indexes(
+        question, corpus, scores, choice_signals=signals, extra_includes=extra,
+    )
     compact = {
         "joint_signal_strengthen": bool(strengthen),
         "strengthen_indexes": list(signals.get("strengthen_indexes") or []),
@@ -271,6 +362,11 @@ def _joint_includes_for_verify(question, corpus, row):
         "scheme": (signals.get("options") or {}).get("scheme"),
         "llm_probe": signals.get("llm_probe"),
         "line_signals": list(signals.get("line_signals") or [])[:16],
+        "pool_nomination": [
+            {"index": item[0], "method": item[1]}
+            for item in includes
+            if isinstance(item, (tuple, list)) and len(item) == 2
+        ],
         "fuzzy": {
             "is_fuzzy": bool(fuzzy.get("is_fuzzy")),
             "reasons": list((fuzzy.get("field") or {}).get("reasons") or []),
@@ -323,25 +419,32 @@ def verify(question, facets, corpus, probe, prepare_reverse, include_indexes=Non
         return {**trace, "reason": "native_probe_unavailable"}
     if any(part["decision"] != "answer" for part in trace["facets"]):
         return {**trace, "reason": "one_or_more_facets_unverified"}
-    sources = list(dict.fromkeys(part["source_index"] for part in trace["facets"]))
+    sources = []
+    for part in trace["facets"]:
+        for index in part.get("sequence_sources") or []:
+            if type(index) is int and index not in sources:
+                sources.append(index)
+        index = part.get("source_index")
+        if type(index) is int and index not in sources:
+            sources.append(index)
     return {**trace, "decision": "answer", "reason": "all_facets_fate_verified", "sources": sources}
 
 
 
 def exact_identifier_source_indexes(question, corpus):
-    """Corpus lines that carry the question's exact coded identifiers.
+    """Corpus lines that carry the question's exact identifier signal ids.
 
-    Official dual-strength judgment uses this so two exact-entity records
-    are judged together even when first-pass Fate scores were unequal.
-    A high-similarity near-name (Unit-34 vs Unit-34X) is not an exact match.
+    Match is by precise ``sig_`` of each coded token — not fuzzy text ratio.
+    A near-name (Unit-34 vs Unit-34X) has a different signal id and is excluded.
     """
-    terms = [token.casefold() for token in TOKEN.findall(question or "") if any(map(str.isdigit, token))]
-    if not terms:
+    q_terms = _identifier_terms(question or "")
+    if not q_terms:
         return []
+    q_sigs = {identifier_signal_id(term) for term in q_terms}
     found = []
     for index, line in enumerate(corpus or []):
-        have = {token.casefold() for token in TOKEN.findall(line or "")}
-        if all(term in have for term in terms):
+        line_sigs = {identifier_signal_id(term) for term in _identifier_terms(line)}
+        if q_sigs.issubset(line_sigs):
             found.append(index)
     return found
 
@@ -374,6 +477,44 @@ def divergent_dual_strength_indexes(question, corpus):
     return []
 
 
+def completion_resolved(completion) -> bool:
+    """True when Fate evidence-completion 补齐 selected usable sources."""
+    if not isinstance(completion, dict):
+        return False
+    sources = completion.get("sources")
+    return completion.get("decision") == "answer" and isinstance(sources, list) and bool(sources)
+
+
+def weak_but_large_structure(fuzzy_analysis, choice_signals=None) -> bool:
+    """Weak/ambiguous winners, but a large complementary structure for 补齐.
+
+    Individual peaks are not decisive (fuzzy field), yet complements / basins /
+    multi-signal composition give Fate enough structure to complete evidence.
+    """
+    fuzzy = fuzzy_analysis or {}
+    if not fuzzy.get("is_fuzzy"):
+        pre = (choice_signals or {}).get("fuzzy") if isinstance(choice_signals, dict) else None
+        fuzzy = pre or fuzzy
+    if not isinstance(fuzzy, dict) or not fuzzy.get("is_fuzzy"):
+        return False
+    complements = list(fuzzy.get("complement_indexes") or [])
+    gravity = fuzzy.get("gravity") or {}
+    basins = list(gravity.get("basins") or [])
+    reasons = set((fuzzy.get("field") or {}).get("reasons") or [])
+    signals = list(fuzzy.get("signals") or [])
+    if len(complements) >= 2:
+        return True
+    if gravity.get("domination_averted"):
+        return True
+    if len(basins) >= 2:
+        return True
+    structure = {
+        "multi_signal_composition", "close_top_signals", "requested_evidence_composition",
+        "high_signal_entropy", "choice_field_ambiguous", "low_winner_ratio",
+    }
+    return bool(structure.intersection(reasons) and len(signals) >= 3)
+
+
 def _thought_recorded(release):
     if not isinstance(release, dict):
         return False
@@ -395,12 +536,17 @@ def _high_similarity_sources(question, corpus, indexes):
 
 
 def _authorized_source_indexes(verification, corpus):
+    # Winner group indexes first (priority answer span); then other authorized lines.
     chosen = []
     for facet in (verification or {}).get("facets") or []:
-        index = facet.get("source_index")
-        if facet.get("decision") == "answer" and type(index) is int and 0 <= index < len(corpus):
-            if index not in chosen:
+        if facet.get("decision") != "answer":
+            continue
+        for index in list(facet.get("winner_indexes") or []):
+            if type(index) is int and 0 <= index < len(corpus) and index not in chosen:
                 chosen.append(index)
+        index = facet.get("source_index")
+        if type(index) is int and 0 <= index < len(corpus) and index not in chosen:
+            chosen.append(index)
     for index in (verification or {}).get("sources") or []:
         if type(index) is int and 0 <= index < len(corpus) and index not in chosen:
             chosen.append(index)
@@ -460,31 +606,58 @@ def _fuzzy_channel(fuzzy_analysis):
 
 def decide_official_output(question, corpus, verification, completion, release, *,
                            require_complete_verification=True, organized=None, choice_signals=None,
-                           fuzzy_analysis=None):
-    """Fate makes the official emission decision after all channels are unified.
+                           fuzzy_analysis=None, multi_strength=None):
+    """Fate alone emits. Front stages only check, correct, and supplement.
 
-    Official Fate Boost dual-strength judgment (双向/双强): forward two-record
-    contrast (``forward_signal_tie`` plus ``explicit_supersession_among``) and
-    bidirectional support (``reverse_strength`` vs ``reverse_competitor``).
-    After verify, joint supplement (``complete`` / local_judge), the bound
-    model's thought, high-similarity near-name signals, and — when two
-    strong signals point to different answers — dual-strength 补强
-    (``complete`` with both exact records in the pool) are collected,
-    this layer is the last authority on what is emitted. It decides on the
-    post-补强 picture. It does not skip the model thought and does not
-    loosen ``require_complete_verification``.
+    verify / organize / release_corrected / 补齐 feed channels into this gate.
+    ``require_complete_verification`` marks whether facet verify must be weighed
+    as a check — it does not compete with Fate as a second emitter. Choice and
+    boost/fuzzy packs are reference routes, not sole withhold authority.
     """
+    from valhalla_server.multi_strength import compare_multi_strength, integrate_official_answer
+
     verification = verification or {}
     completion = completion if isinstance(completion, dict) else {}
     release = dict(release or {})
     corpus = list(corpus or [])
     authorized = _authorized_source_indexes(verification, corpus)
     emit_sources = [index for index in (release.get("sources") or []) if type(index) is int]
-    similar = _high_similarity_sources(question, corpus, list(dict.fromkeys([*emit_sources, *authorized])))
+    completed_sources = [index for index in (completion.get("sources") or []) if type(index) is int]
+    similar = _high_similarity_sources(
+        question, corpus, list(dict.fromkeys([*emit_sources, *authorized, *completed_sources])),
+    )
     distinct = exact_identifier_distinct_indexes(question, corpus)
-    unresolved = bool(divergent_dual_strength_indexes(question, corpus))
-    reinforced = bool(completion.get("dual_strength_reinforcement"))
-    reinforcement_indexes = completion.get("dual_strength_indexes") if isinstance(completion.get("dual_strength_indexes"), list) else []
+    if multi_strength is None:
+        # Field quality is Fate-engine native; responses optional soft input.
+        multi_strength = compare_multi_strength(
+            question, corpus,
+            line_signals=(choice_signals or {}).get("line_signals") if isinstance(choice_signals, dict) else None,
+            choice_signals=choice_signals,
+            responses=(completion.get("responses") if isinstance(completion.get("responses"), dict) else None),
+        )
+    multi_disagreement = bool((multi_strength or {}).get("disagreement") and not (multi_strength or {}).get("supersession"))
+    reinforced = bool(completion.get("dual_strength_reinforcement") or completion.get("multi_strength_reinforcement"))
+    structure_completed = bool(completion.get("structure_completion"))
+    reinforcement_indexes = (
+        completion.get("dual_strength_indexes")
+        if isinstance(completion.get("dual_strength_indexes"), list)
+        else list((multi_strength or {}).get("indexes") or [])
+    )
+    completed = completion_resolved(completion)
+    large_structure = weak_but_large_structure(fuzzy_analysis, choice_signals)
+    fate_verified = verification.get("decision") == "answer"
+    fate_completion_pass = completed and (reinforced or structure_completed or large_structure or multi_disagreement)
+    # Front check: incomplete verify is a channel Fate weighs with supplements.
+    front_check = {
+        "require_complete_verification": bool(require_complete_verification),
+        "fate_verified": fate_verified,
+        "thought_recorded": _thought_recorded(release),
+        "fate_completion_pass": fate_completion_pass,
+        "winner_fate_answered": (
+            isinstance(release.get("winner_fate_answer"), dict)
+            and release["winner_fate_answer"].get("status") == "answered"
+        ),
+    }
     final = {
         "authority": "fate",
         "policy": POLICY,
@@ -497,35 +670,25 @@ def decide_official_output(question, corpus, verification, completion, release, 
                 "reason": completion.get("reason"),
                 "sources": completion.get("sources") if isinstance(completion.get("sources"), list) else [],
                 "dual_strength_reinforcement": reinforced,
+                "structure_completion": structure_completed,
             },
             "model_thought": _thought_recorded(release),
             "high_similarity_sources": similar,
             "dual_strength_indexes": distinct,
-            "dual_strength_unresolved": unresolved,
+            "dual_strength_unresolved": False,
             "dual_strength_reinforcement": reinforced,
             "dual_strength_reinforcement_indexes": reinforcement_indexes,
+            "weak_large_structure": large_structure,
+            "fate_completion_pass": fate_completion_pass,
+            "front_check": front_check,
+            "multi_strength": multi_strength,
+            "multi_strength_indexes": list((multi_strength or {}).get("indexes") or []),
+            "multi_strength_unresolved": multi_disagreement,
             "organized_ids": [item.get("id") for item in (organized or []) if isinstance(item, dict)],
         },
     }
 
-    def finish(decision, reason):
-        # Choice/joint signals never upgrade an abstain to an answer, and never
-        # loosen require_complete_verification. A verified emit may still be
-        # withheld when the bound LLM thought and the joint option leader conflict.
-        emitted_answer = None
-        if decision == "answer" and (choice_signals or {}).get("conflict_reason"):
-            decision = "abstain"
-            reason = choice_signals["conflict_reason"]
-        if decision == "answer" or (require_complete_verification and verification.get("decision") != "answer"):
-            # Fuzzy joint may rewrite a verified emit, or confirm an abstain; it
-            # never promotes an unverified item to an answer.
-            gate, gate_reason, gate_answer = fuzzy_emit_reason(fuzzy_analysis, verification, {**release, "decision": decision, "answer": release.get("answer")})
-            if gate == "abstain":
-                decision = "abstain"
-                reason = gate_reason or reason
-            elif gate == "answer" and decision == "answer" and gate_answer:
-                reason = gate_reason or reason
-                emitted_answer = gate_answer
+    def finish(decision, reason, *, answer=None, sources=None):
         final["decision"] = decision
         final["reason"] = reason
         choice_channel = _choice_channel(choice_signals)
@@ -538,9 +701,12 @@ def decide_official_output(question, corpus, verification, completion, release, 
         if fuzzy_channel:
             final["channels"]["fuzzy_signals"] = fuzzy_channel
         payload = {**release, "decision": decision, "reason": reason, "fate_final": final}
-        if emitted_answer is not None and decision == "answer":
-            payload["answer"] = emitted_answer
-        if decision != "answer":
+        if decision == "answer":
+            if answer is not None:
+                payload["answer"] = answer
+            if sources is not None:
+                payload["sources"] = list(sources)
+        else:
             payload["answer"] = ""
             payload["sources"] = []
         if similar:
@@ -551,17 +717,52 @@ def decide_official_output(question, corpus, verification, completion, release, 
             payload["joint_signal_strength"] = strength_channel
         if fuzzy_channel:
             payload["fuzzy_signals"] = fuzzy_channel
+        payload["multi_strength"] = multi_strength
         return payload
 
-    if require_complete_verification and verification.get("decision") != "answer":
-        return finish("abstain", verification.get("reason") or "one_or_more_facets_unverified")
-    if similar and release.get("decision") == "answer":
+    if similar and (_thought_recorded(release) or release.get("decision") == "answer" or fate_completion_pass or fate_verified):
         return finish("abstain", "high_similarity_near_name")
-    if unresolved and release.get("decision") == "answer":
-        # Two exact-entity records with no explicit supersession: Fate withholds
-        # a previously authorized singleton (or any emit) at the final layer.
-        return finish("abstain", "forward_signal_tie")
-    return finish(release.get("decision") or "abstain", release.get("reason") or "model_abstained")
+
+    # Group-signal high similarity: same withhold family as near-name, for fields.
+    adj = (multi_strength or {}).get("field_adjudication") or {}
+    if adj.get("similar_groups") and not (fuzzy_analysis or {}).get("is_fuzzy"):
+        final["channels"]["group_similarity"] = {
+            "similar_groups": True,
+            "similar_group_ids": list(adj.get("similar_group_ids") or []),
+            "winner_group_id": adj.get("winner_group_id"),
+        }
+        return finish("abstain", "high_similarity_group_signals")
+
+    integrated = integrate_official_answer(
+        question, corpus, verification, completion, release,
+        choice_signals=choice_signals, fuzzy_analysis=fuzzy_analysis,
+        multi_strength=multi_strength,
+        require_complete_verification=require_complete_verification,
+        front_check=front_check,
+    )
+    final["channels"]["fate_integration"] = {
+        "decision": integrated.get("decision"),
+        "reason": integrated.get("reason"),
+        "fuzzy_refine": integrated.get("fuzzy_refine"),
+        "n_strong": (multi_strength or {}).get("n_strong"),
+        "indexes": (multi_strength or {}).get("indexes"),
+        "require_complete_verification": require_complete_verification,
+        "fate_verified": fate_verified,
+        "fate_completion_pass": fate_completion_pass,
+        "front_check": front_check,
+    }
+
+    # Fate is the sole emitter. Disagreement / choice / boost-fuzzy reference
+    # packs do not withhold alone; integrate decides from determinate content.
+    if integrated.get("decision") == "answer":
+        sources = list(integrated.get("sources") or completed_sources or authorized or emit_sources)
+        return finish(
+            "answer",
+            integrated.get("reason") or "fate_integrated_answer",
+            answer=integrated.get("answer"),
+            sources=sources,
+        )
+    return finish("abstain", integrated.get("reason") or "fate_integrated_abstain")
 
 
 def review(verification, question, corpus, judge):

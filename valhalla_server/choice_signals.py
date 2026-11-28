@@ -1,17 +1,15 @@
-"""Choice-style recognition and joint LLM+Boost signal tracking.
+"""Choice-style recognition and Fate option-group organization.
 
 Official-path Fate channel, not a scorer hook. Option labels are inferred
 from the item (question and evidence). The set is not hardcoded to A-D and
 is not keyed off a fixed "The correct answer is (X)" schema.
 
-Signal strength is jointly produced by Boost (Fate field / native scores /
-lexical evidence) and the bound LLM (thought parse and optional probe).
-Neither source alone is the official strength.
+When option bodies are identified, strength is Fate-native only (bound
+probe over option texts). Lexical overlap / IDF / exclusive-hit mass is not
+used. Diagnostic thought/probe packs do not invent field strength.
 
-VALHALLA_TEST_JOINT_SIGNAL_STRENGTHEN is a named test-time flag. When set,
-high joint-strength lines may be injected into the official candidate pool
-for verification and organize/complete. It must not become a product default
-and does not loosen require_complete_verification.
+VALHALLA_TEST_JOINT_SIGNAL_STRENGTHEN is a named test-time flag for label-only
+items. It must not become a product default.
 """
 
 from __future__ import annotations
@@ -31,6 +29,8 @@ CHOICE_PROBE_MAX_LINES = 12
 CHOICE_PROBE_LINE_CHARS = 360
 CHOICE_PROBE_MAX_TOKENS = 256
 CHOICE_PROBE_TIMEOUT = 50.0
+# Option groups below this mass are uninformative (no body/joint yet).
+SELECTION_GROUP_FLOOR = 1.25
 
 _LATIN = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _STEMS = "甲乙丙丁戊己庚辛壬癸"
@@ -130,61 +130,33 @@ def infer_choice_options(question: str, corpus=None) -> dict[str, Any]:
 
 
 def boost_option_signals(question: str, corpus, options: dict[str, Any], responses=None) -> dict[str, dict[str, Any]]:
-    option_labels = list(options.get("options") or [])
-    option_texts = dict(options.get("option_texts") or {})
-    texts = _corpus_texts(corpus)
-    responses = _normalize_responses(responses, len(texts))
-    out = {}
-    for label in option_labels:
-        body = (option_texts.get(label) or "").strip()
-        mentions = []
-        lexical = 0.0
-        native = 0.0
-        patterns = _label_mention_patterns(label, options.get("scheme"))
-        body_terms = _content_terms(body)
-        question_terms = _content_terms(question or "")
-        for index, line in enumerate(texts):
-            mention = any(pattern.search(line) for pattern in patterns)
-            overlap = _term_overlap(body_terms or question_terms, line)
-            line_native = responses.get(index, 0.0)
-            if mention or overlap >= 0.15 or (body and body[:24] and body[:24] in line):
-                mentions.append(index)
-                lexical = max(lexical, 0.55 * mention + 0.45 * overlap)
-                if mention:
-                    native = max(native, _squash(line_native) if line_native else 0.35)
-                elif line_native:
-                    native = max(native, _squash(line_native) * max(overlap, 0.2))
-        score = max(lexical, native)
-        if mentions and not score:
-            score = 0.2
-        out[label] = {
-            "boost": round(min(1.0, score), 4),
-            "evidence_indexes": mentions[:12],
-            "source": "boost",
-        }
-    return out
+    """Option side-channel placeholder — no lexical option↔line mass.
+
+    Fate-native option strength is ``fate_option_native_scores`` / selection
+    field. This map stays empty so joint diagnostics cannot invent strength.
+    """
+    del question, corpus, responses
+    return {
+        label: {"boost": None, "evidence_indexes": [], "source": "fate_deferred"}
+        for label in (options.get("options") or [])
+    }
 
 
 def boost_line_signals(question: str, corpus, responses=None, limit: int = 16) -> list[dict[str, Any]]:
+    """Line ranks from Fate-native responses only (no token overlap / IDF)."""
+    del question  # not used for lexical mass
     texts = _corpus_texts(corpus)
     responses = _normalize_responses(responses, len(texts))
-    question_terms = _content_terms(question or "")
     ranked = []
-    for index, line in enumerate(texts):
+    for index in range(len(texts)):
         native = responses.get(index, 0.0)
-        overlap = _term_overlap(question_terms, line)
-        marked = _quoted_or_marked_fact(line)
-        quote_hit = 1.0 if marked else 0.0
-        score = max(_squash(native), 0.6 * overlap + 0.4 * quote_hit * max(overlap, 0.3))
-        if marked:
-            score = max(score, 0.55 if overlap > 0 or native else 0.4)
-        if score <= 0:
+        if not native or native <= 0:
             continue
         ranked.append({
             "index": index,
-            "boost": round(min(1.0, score), 4),
+            "boost": round(min(1.0, _squash(native)), 4),
             "native_score": native,
-            "source": "boost",
+            "source": "fate_native",
         })
     ranked.sort(key=lambda item: (-item["boost"], item["index"]))
     return ranked[:limit]
@@ -394,6 +366,268 @@ def choice_conflict_reason(option_pack: dict[str, Any] | None) -> str | None:
     return "choice_option_signal_conflict"
 
 
+def selection_options_identified(options: dict[str, Any] | None) -> bool:
+    """True when 泛选择 recognized labels (bodies optional)."""
+    labels = list((options or {}).get("options") or [])
+    return len(labels) >= 2
+
+
+def selection_option_bodies_ready(options: dict[str, Any] | None) -> bool:
+    """Long-question 泛选择: option bodies identified → option-strength-only mode."""
+    labels = list((options or {}).get("options") or [])
+    if len(labels) < 2:
+        return False
+    texts = (options or {}).get("option_texts") or {}
+    n_bodies = sum(1 for label in labels if (texts.get(label) or "").strip())
+    return n_bodies >= 2
+
+
+def fate_option_native_scores(question: str, options: dict[str, Any]) -> dict[str, float]:
+    """Fate-native strength for each identified option (no lexical mass rules).
+
+    Scores option bodies as candidate lines under the question via the bound
+    Fate probe. Empty when unbound / unavailable — then the field withholds.
+    """
+    labels = list((options or {}).get("options") or [])
+    texts = dict((options or {}).get("option_texts") or {})
+    if len(labels) < 2:
+        return {}
+    lines = [
+        f"{label}. {(texts.get(label) or '').strip()}".strip()
+        for label in labels
+    ]
+    try:
+        from valhalla_server.bound_fate import score_lines
+        from valhalla_server.model_binding import status as binding_status
+
+        if not (binding_status() or {}).get("bound"):
+            return {}
+        scored, _ = score_lines(question or "", lines)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, ImportError):
+        return {}
+    out: dict[str, float] = {}
+    for index, label in enumerate(labels):
+        try:
+            value = float(scored.get(index) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            out[label] = value
+    return out
+
+
+def _option_corpus_members(body: str, corpus) -> list[int]:
+    """Ground an option body to corpus lines that carry it (membership, not strength)."""
+    needle = (body or "").strip().casefold()
+    if not needle or len(needle) < 2:
+        return []
+    members = []
+    for index, line in enumerate(corpus or []):
+        hay = (line or "").casefold()
+        if needle in hay:
+            members.append(index)
+    return members
+
+
+def build_selection_option_groups(
+    options: dict[str, Any],
+    corpus,
+    *,
+    fate_scores: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """One Fate signal group per identified selection option.
+
+    Strength is Fate-native only (``fate_scores``). Corpus lines that contain
+    the option body become ``member_indexes`` (grounding). No exclusive-hit /
+    body-mass / lexical-boost invent-strength.
+    """
+    from valhalla_server.sequence_signals import field_group_signal_id
+
+    corpus = list(corpus or [])
+    labels = list((options or {}).get("options") or [])
+    texts = dict((options or {}).get("option_texts") or {})
+    fate_scores = fate_scores if isinstance(fate_scores, dict) else {}
+    groups: list[dict[str, Any]] = []
+    for label in labels:
+        body = (texts.get(label) or "").strip()
+        members = _option_corpus_members(body, corpus)
+        sid_corpus = [corpus[i] for i in members] if members else [f"{label}. {body}"]
+        sid = field_group_signal_id(
+            list(range(len(sid_corpus))),
+            sid_corpus,
+        )
+        try:
+            strength = float(fate_scores.get(label) or 0.0)
+        except (TypeError, ValueError):
+            strength = 0.0
+        if strength < 0:
+            strength = 0.0
+        layers = [
+            {
+                "index": index,
+                "depth": depth,
+                "structural": 0.0,
+                "native_score": strength if depth == 0 else 0.0,
+                "layer_fate": strength if depth == 0 else 0.0,
+                "fate_running": strength,
+                "layer_strength": strength,
+            }
+            for depth, index in enumerate(members)
+        ]
+        groups.append({
+            "kind": "selection_option",
+            "label": label,
+            "option_body": body,
+            "member_indexes": members,
+            "signal_id": sid,
+            "group_id": sid,
+            "strength": strength,
+            "structural_total": 0.0,
+            "fate_total": strength,
+            "n_layers": max(1, len(layers)),
+            "layers": layers,
+            "fate_native": strength,
+        })
+    return groups
+
+
+def selection_energy_field(
+    options: dict[str, Any],
+    corpus,
+    *,
+    fate_scores: dict[str, float] | None = None,
+    line_responses: dict[int, float] | None = None,
+) -> dict[str, Any]:
+    """Option reference path: Fate-native option scores after corpus membership.
+
+    winner_label is set only when the winning option has corpus signal members.
+    Ungrounded options keep selection reference only (no invented line winner).
+    """
+    from valhalla_server.sequence_signals import groups_highly_similar
+
+    corpus = list(corpus or [])
+    groups = build_selection_option_groups(options, corpus, fate_scores=fate_scores)
+    grounded = [group for group in groups if group.get("member_indexes")]
+    # Prefer options that have corpus signal members when ranking for a label.
+    ranked = sorted(
+        groups,
+        key=lambda row: (
+            -float(row.get("strength") or 0.0),
+            0 if row.get("member_indexes") else 1,
+            row.get("label") or "",
+        ),
+    )
+    nodes = []
+    index_signal: dict[int, str] = {}
+    for group in ranked:
+        sid = group.get("signal_id") or group.get("group_id")
+        for layer in group.get("layers") or []:
+            index_signal[layer["index"]] = sid
+            nodes.append({
+                "index": layer["index"],
+                "group_id": group.get("group_id"),
+                "signal_id": sid,
+                "structural": layer.get("structural"),
+                "native_score": layer.get("native_score"),
+                "mass": layer.get("layer_strength"),
+                "label": group.get("label"),
+                "id_count": 0,
+                "length": len(corpus[layer["index"]] or "") if 0 <= layer["index"] < len(corpus) else 0,
+            })
+    ranked_indexes: list[int] = []
+    for group in ranked:
+        for index in group.get("member_indexes") or []:
+            if index not in ranked_indexes:
+                ranked_indexes.append(index)
+
+    winner = None
+    runner_up = None
+    for group in ranked:
+        if group.get("member_indexes"):
+            if winner is None:
+                winner = group
+            elif runner_up is None:
+                runner_up = group
+                break
+    if winner is None and ranked:
+        # No corpus-grounded option: selection reference only — do not invent a
+        # corpus-line winner path (Writer/Fate may still answer from 补齐 evidence).
+        del line_responses  # accepted for call-site compatibility
+        return {
+            "kind": "integrated_energy_field",
+            "sequence_kind": "selection_options",
+            "energy": sum(float(group.get("strength") or 0.0) for group in ranked),
+            "n_members": 0,
+            "n_groups": len(ranked),
+            "groups": ranked,
+            "nodes": nodes,
+            "index_signal_ids": {},
+            "member_scores": [],
+            "leader_index": None,
+            "winner_group_id": None,
+            "winner_signal_id": None,
+            "winner_label": None,
+            "winner_indexes": [],
+            "ranked_indexes": [],
+            "similar_groups": False,
+            "similar_group_ids": [],
+            "decisive": False,
+            "option_only": True,
+            "corpus_signal_winner": False,
+            "grounded_options": 0,
+        }
+
+    winner_strength = float((winner or {}).get("strength") or 0.0)
+    decisive = bool(winner and winner.get("member_indexes") and winner_strength >= SELECTION_GROUP_FLOOR)
+    similar = bool(
+        decisive and winner and runner_up and groups_highly_similar(winner, runner_up)
+    )
+    winner_sid = (winner or {}).get("signal_id") or (winner or {}).get("group_id") if decisive else None
+    # Label only after corpus signal members were selected.
+    winner_label = (winner or {}).get("label") if decisive and not similar else None
+    winner_indexes = list((winner or {}).get("member_indexes") or []) if decisive and not similar else []
+    return {
+        "kind": "integrated_energy_field",
+        "sequence_kind": "selection_options",
+        "energy": sum(float(group.get("strength") or 0.0) for group in ranked),
+        "n_members": len(ranked_indexes),
+        "n_groups": len(ranked),
+        "groups": ranked,
+        "nodes": nodes,
+        "index_signal_ids": index_signal,
+        "member_scores": [
+            {
+                "index": row["index"],
+                "score": row["mass"],
+                "structural": row["structural"],
+                "native_score": row["native_score"],
+                "group_id": row.get("group_id"),
+                "signal_id": row.get("signal_id"),
+                "label": row.get("label"),
+            }
+            for row in nodes
+        ],
+        "leader_index": winner_indexes[0] if winner_indexes else None,
+        "winner_group_id": winner_sid,
+        "winner_signal_id": winner_sid,
+        "winner_label": winner_label,
+        "winner_indexes": winner_indexes,
+        "ranked_indexes": ranked_indexes if decisive else [],
+        "similar_groups": similar,
+        "similar_group_ids": (
+            [
+                (winner or {}).get("signal_id") or (winner or {}).get("group_id"),
+                (runner_up or {}).get("signal_id") or (runner_up or {}).get("group_id"),
+            ]
+            if similar else []
+        ),
+        "decisive": decisive,
+        "option_only": True,
+        "corpus_signal_winner": False,
+        "grounded_options": len(grounded),
+    }
+
+
 def collect_official_signals(
     *,
     question: str,
@@ -401,6 +635,7 @@ def collect_official_signals(
     responses=None,
     thought: str | None = None,
     llm_probe: dict[str, Any] | None = None,
+    option_fate_scores: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     options = infer_choice_options(question, corpus)
     if llm_probe and llm_probe.get("ok") and llm_probe.get("options") and not options["options"]:
@@ -414,6 +649,7 @@ def collect_official_signals(
                 "option_texts": {},
                 "source": "llm_probe",
             }
+    # boost / joint packs are output reference routes — not selection strength.
     boost_options = boost_option_signals(question, corpus, options, responses) if options["options"] else {}
     boost_lines = boost_line_signals(question, corpus, responses)
     thought_leading = leading_option_from_text(thought or "", options) if options["options"] else None
@@ -440,10 +676,42 @@ def collect_official_signals(
         (llm_probe or {}).get("line_scores") if llm_probe and llm_probe.get("ok") else None,
         (llm_probe or {}).get("supporting_line_ids") if llm_probe and llm_probe.get("ok") else None,
     )
+    selection_field = None
+    option_only = False
+    fate_scores: dict[str, float] = dict(option_fate_scores or {}) if option_fate_scores is not None else {}
+    line_responses = _normalize_responses(responses, len(_corpus_texts(corpus)))
+    if selection_option_bodies_ready(options):
+        # Option is the selection reference path: Fate-native + corpus members.
+        if option_fate_scores is None:
+            fate_scores = fate_option_native_scores(question, options)
+        selection_field = selection_energy_field(
+            options, corpus, fate_scores=fate_scores, line_responses=line_responses,
+        )
+        option_only = True
+        if selection_field.get("winner_label"):
+            option_pack = {
+                **option_pack,
+                "leading": selection_field.get("winner_label"),
+                "field_leading": selection_field.get("winner_label"),
+            }
+    elif selection_options_identified(options):
+        # Labels only (yes/no, bare A–D): option field still primary reference.
+        selection_field = selection_energy_field(
+            options, corpus, fate_scores=fate_scores, line_responses=line_responses,
+        )
     return {
         "is_choice": bool(options.get("is_choice")),
         "options": options,
         "option_signals": option_pack,
+        "option_groups": list((selection_field or {}).get("groups") or []),
+        "selection_field": selection_field,
+        "option_fate_scores": dict(fate_scores),
+        "option_only": option_only,
+        "output_reference": {
+            "boost_fuzzy": True,
+            "option_path": True,
+            "note": "boost/fuzzy are output reference routes; option field is selection reference",
+        },
         "line_signals": line_signals,
         "llm_probe": None if not llm_probe else {
             "ok": bool(llm_probe.get("ok")),
@@ -451,9 +719,15 @@ def collect_official_signals(
             "leading": llm_probe.get("leading"),
             "options": list(llm_probe.get("options") or []),
         },
-        "strengthen_indexes": strong_capture_indexes(line_signals),
-        "joint_signal_strengthen": joint_signal_strengthen_enabled(),
-        "conflict_reason": choice_conflict_reason(option_pack),
+        "strengthen_indexes": (
+            [] if option_only else strong_capture_indexes(line_signals)
+        ),
+        "joint_signal_strengthen": (
+            False if option_only else joint_signal_strengthen_enabled()
+        ),
+        "conflict_reason": (
+            None if option_only else choice_conflict_reason(option_pack)
+        ),
     }
 
 
@@ -810,17 +1084,27 @@ def _option_record(scheme: str, run: list[tuple[str, str]], source: str) -> dict
 def _pick_best_option_set(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not candidates:
         return None
-    # If the question already has a set, prefer that scheme and merge evidence
-    # bodies for the same labels.
+    # Prefer the question's option set. Evidence may fill empty bodies only —
+    # never overwrite an already-identified question body with a longer
+    # document paragraph (that polluted option texts into wrong groups).
     question_sets = [item for item in candidates if item["source"] == "question"]
     pool = question_sets or candidates
     best = max(pool, key=lambda item: (item["_score"], len(item["options"])))
     merged_texts = dict(best["option_texts"])
+    question_locked = {
+        label for label, body in merged_texts.items()
+        if body and best.get("source") == "question"
+    }
     for item in candidates:
-        if item["scheme"] == best["scheme"] or set(item["options"]) == set(best["options"]):
-            for label, body in item["option_texts"].items():
-                if label in best["options"] and body and len(body) > len(merged_texts.get(label, "")):
-                    merged_texts[label] = body
+        if item["scheme"] != best["scheme"] and set(item["options"]) != set(best["options"]):
+            continue
+        for label, body in item["option_texts"].items():
+            if label not in best["options"] or not body:
+                continue
+            if label in question_locked:
+                continue
+            if len(body) > len(merged_texts.get(label, "")):
+                merged_texts[label] = body
     result = {
         "is_choice": True,
         "scheme": best["scheme"],

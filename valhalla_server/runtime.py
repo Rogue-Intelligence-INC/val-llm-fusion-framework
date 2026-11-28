@@ -41,12 +41,37 @@ _installed = False
 _signals_installed = False
 
 OWNER_FILE = ".owner"
-_PID_RE = re.compile(r"^(?P<stem>.+?)_(?P<pid>\d+)_[^_]*\.exe$")
+_PID_RE = re.compile(r"^(?P<stem>.+?)_(?P<pid>\d+)_[a-zA-Z0-9_-]+\.exe$")
 
 
 def _cache() -> Path:
     # Read through the module so tests (and VALHALLA_CACHE) can redirect it.
     return Path(config.CACHE)
+
+
+def protected_cache_paths() -> list[Path]:
+    """Product caches that must never be purged by serve() or the demo."""
+    root = Path(config.ROOT)
+    return [
+        root / "runtime" / ".cache",
+        root / "output" / "eval-boost-p0p1-20261126" / "isolated-cache",
+        root / "output" / "local-official-fate-20261126" / "isolated-cache",
+    ]
+
+
+def cache_purge_blocked(path: Path) -> str | None:
+    """Why a cache must not be purged, or None if purge of this path is allowed."""
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        return None
+    for protected in protected_cache_paths():
+        try:
+            if resolved == protected.resolve():
+                return "protected_product_cache"
+        except OSError:
+            continue
+    return None
 
 
 def _source(name: str) -> Path:
@@ -126,7 +151,12 @@ def purge_stale_cache(cache: Path | None = None) -> dict:
       (folders without an owner file predate this scheme and are removed).
     Returns counts and bytes for logging."""
     root = Path(cache) if cache is not None else _cache()
-    report = {"files": 0, "dirs": 0, "bytes": 0, "kept": 0, "failed": []}
+    report = {"files": 0, "dirs": 0, "bytes": 0, "kept": 0, "failed": [], "skipped": False, "reason": None}
+    blocked = cache_purge_blocked(root)
+    if blocked:
+        report["skipped"] = True
+        report["reason"] = blocked
+        return report
     if not root.is_dir():
         return report
     for item in root.iterdir():

@@ -23,6 +23,7 @@ import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
+from uuid import uuid4
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 DEFAULT_SESSION = "default"
@@ -126,6 +127,20 @@ class SessionStore:
 
     def put_media(self, key: object, items: list[dict]) -> None:
         self._put(key, "media", list(items))
+
+    def put_document(self, key: SessionKey, session: dict, document: dict) -> None:
+        """Commit an engine session and its source metadata in one SQLite write."""
+        self._put(key, "session", {"engine": session, "document": document, "activation_id": uuid4().hex})
+
+    def put_feedback(self, key: SessionKey, workspace: dict, feedback: dict) -> bool:
+        """Checkpoint only against the exact workspace used for this answer."""
+        before = json.dumps(workspace, ensure_ascii=False, separators=(",", ":"))
+        after = json.dumps({**workspace, "feedback": feedback}, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            result = self._db.execute(
+                "UPDATE sessions SET session=?, updated=? WHERE tenant=? AND session_id=? AND model=? AND session=?",
+                (after, time.time(), *key, before))
+            return result.rowcount == 1
 
     def drop(self, key: object, *, media: bool = False) -> None:
         """Forget the engine session and corpus (the media registry is kept

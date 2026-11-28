@@ -171,8 +171,9 @@ class DecideOfficialOutputFuzzyTests(unittest.TestCase):
             "complement_indexes": [0],
         }
 
-    def test_decide_does_not_emit_unverified_fuzzy_joint(self):
+    def test_decide_integrates_thought_via_multi_strength_not_fuzzy_alone(self):
         from valhalla_server.fate_coverage import decide_official_output
+        # A determinate thought is integrated by Fate; fuzzy is channel-only.
         out = decide_official_output(
             "根据文档，选甲或乙。",
             ["徽章 69007 属于乙组。"],
@@ -182,11 +183,27 @@ class DecideOfficialOutputFuzzyTests(unittest.TestCase):
             require_complete_verification=True,
             fuzzy_analysis=self._fuzzy(),
         )
-        self.assertEqual(out["decision"], "abstain")
-        self.assertEqual(out["reason"], "one_or_more_facets_unverified")
-        self.assertEqual(out["answer"], "")
+        self.assertEqual(out["decision"], "answer")
+        self.assertEqual(out["reason"], "fate_integrated_answer")
+        self.assertEqual(out["answer"], "乙")
         self.assertTrue(out["fuzzy_signals"]["is_fuzzy"])
         self.assertEqual(out["fuzzy_signals"]["joint_candidate"]["option"], "乙")
+        self.assertIn("multi_strength", out)
+
+    def test_decide_abstains_without_determinate_integrated_answer(self):
+        from valhalla_server.fate_coverage import decide_official_output
+        out = decide_official_output(
+            "根据文档，选甲或乙。",
+            ["徽章 69007 属于乙组。"],
+            {"decision": "abstain", "reason": "one_or_more_facets_unverified"},
+            {},
+            {"decision": "abstain", "answer": "", "sources": [], "model_thought": ""},
+            require_complete_verification=True,
+            fuzzy_analysis=self._fuzzy(),
+        )
+        self.assertEqual(out["decision"], "abstain")
+        self.assertEqual(out["reason"], "fate_integrated_abstain")
+        self.assertEqual(out["answer"], "")
 
 
 if __name__ == "__main__":
