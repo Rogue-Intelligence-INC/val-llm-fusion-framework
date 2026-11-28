@@ -2,7 +2,7 @@
 
 ## 一句话
 
-Official Ask 写成「Fate 选路径 + Writer 做答」；写池改为 **probe ⊕ 信号模块（取消暗区）**；选项侧加 **信号连接 + 自适应裁决**；清掉人为连接 hack 后可靠基线 **7/8**。
+Official Ask 写成「Fate 选路径 + Writer 做答」；写池改为 **probe ⊕ 信号模块（取消暗区）**；选项侧加 **信号连接 + 自适应裁决**；清掉人为连接 hack 后可靠基线 **7/8**。晚间补齐：**有胜者放行 / 无唯一胜者→集合折成一信号放行 / 无路径据答**；**LLM probe 判定 = 强参考**。
 
 ---
 
@@ -45,8 +45,15 @@ Official Ask 写成「Fate 选路径 + Writer 做答」；写池改为 **probe �
 | 连接 hack 历史 | 8/8 | **不可靠** |
 | 清 hack · 保留模块 | 7/8 | C✓ D→B |
 | **旋钮→自然结构（本轮）** | **7/8** | 同分；无 floor/gain/cap |
+| 集合折信号 + LLM 强参考 | 单题 D 仍 B | probe leading=B；非 Writer 翻盘 |
 
-产物：`output/failed-types-two-each-natural-arch-*`
+产物：`output/failed-types-two-each-natural-arch-*`、`output/one-choice-d-llm-strong-ref`
+
+### 5. 架构升级（晚间）
+
+- 无唯一结构最大 → `set_folded`：集合成员折成一个 `sig_group_` 路径再放行
+- LLM probe 判定做完 → 强参考（`llm_judgment_strong_reference`）；boost/fuzzy 仍只是输出参考
+- 文档：`docs/TECH_OFFICIAL_ASK_SIGNAL_ARCHITECTURE.md` 已同步
 
 ---
 

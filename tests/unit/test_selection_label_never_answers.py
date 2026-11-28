@@ -137,6 +137,65 @@ class SelectionLabelNeverAnswersTests(unittest.TestCase):
         self.assertFalse((release.get("winner_fate_answer") or {}).get("path_hint_used"))
         self.assertEqual(release.get("answer"), "C")
 
+    def test_llm_probe_strong_reference_overrides_writer_flip(self):
+        corpus = [
+            "Struck brief challenged sex discrimination by the nation and the law.",
+            "Ginsburg does not support providing maternity leave to women alone.",
+        ]
+        multi = {
+            "field_adjudication": {
+                "kind": "selection_option_field",
+                "winner_label": None,
+                "winner_signal_id": "sig_folded",
+                "winner_indexes": [0, 1],
+                "ranked_indexes": [0, 1],
+                "n_groups": 2,
+                "set_folded": True,
+                "anti_contamination": False,
+            },
+            "energy_field": {
+                "winner_signal_id": "sig_folded",
+                "winner_indexes": [0, 1],
+                "ranked_indexes": [0, 1],
+                "set_folded": True,
+                "groups": [
+                    {"kind": "selection_option", "label": "B", "signal_id": "sig_b", "member_indexes": [0]},
+                    {"kind": "selection_option", "label": "D", "signal_id": "sig_d", "member_indexes": [1]},
+                ],
+            },
+        }
+        options = {
+            "is_choice": True,
+            "scheme": "letter",
+            "options": ["A", "B", "C", "D"],
+            "option_texts": {
+                "B": "Sex discrimination under national law.",
+                "D": "Ginsburg does not support providing maternity leave to women alone.",
+            },
+        }
+
+        def fake_writer(*_a, **_k):
+            return {"decision": "complete", "answer": "B", "sources": [0]}
+
+        with patch("valhalla_server.evidence.local_answer", side_effect=fake_writer):
+            release, answered = apply_winner_fate_answer(
+                "Q?\nA. a\nB. b\nC. c\nD. d",
+                corpus,
+                {"model_thought": "B"},
+                multi,
+                organized=[{"id": 0, "text": corpus[0]}, {"id": 1, "text": corpus[1]}],
+                choice_signals={
+                    "options": options,
+                    "llm_strong_reference": "D",
+                    "llm_probe": {"ok": True, "leading": "D", "option_scores": {"D": 0.9, "B": 0.2}},
+                },
+            )
+        self.assertTrue(answered)
+        wfa = release.get("winner_fate_answer") or {}
+        self.assertEqual(wfa.get("method"), "llm_judgment_strong_reference")
+        self.assertFalse(wfa.get("label_locked"))
+        self.assertIn("maternity", (release.get("answer") or "").casefold())
+
 
 if __name__ == "__main__":
     unittest.main()

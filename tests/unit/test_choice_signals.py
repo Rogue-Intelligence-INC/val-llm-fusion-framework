@@ -159,13 +159,16 @@ class InferChoiceOptionsTests(unittest.TestCase):
         self.assertEqual(labels, {"A", "B", "C"})
         field = collected.get("selection_field") or {}
         self.assertEqual(field.get("n_groups"), 3)
-        # Single module → adaptive multi_strong_set (no thesis winner_label).
+        # Single module → fold set into one path signal (放行); no thesis letter.
         self.assertEqual(field.get("adjudication_mode"), "multi_strong_set")
         self.assertIsNone(field.get("winner_label"))
-        self.assertEqual(field.get("winner_indexes") or [], [])
+        self.assertTrue(field.get("set_folded"))
+        self.assertTrue(field.get("winner_indexes"))
         self.assertIn(0, field.get("ranked_indexes") or [])
         self.assertFalse(field.get("similar_groups"))
         self.assertTrue(field.get("option_only"))
+        # LLM probe judgment is strong reference once done (not boost/fuzzy).
+        self.assertEqual(collected.get("llm_strong_reference"), "A")
         by_label = {g["label"]: g for g in groups}
         self.assertEqual(by_label["A"]["fate_native"], 2.4)
         self.assertEqual(by_label["A"]["member_indexes"], [0])

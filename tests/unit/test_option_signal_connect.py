@@ -62,7 +62,7 @@ class OptionSignalConnectTests(unittest.TestCase):
         else:
             self.assertGreater(max(scores.values()), min(scores.values()))
 
-    def test_single_module_uses_multi_strong_set_not_thesis_sort(self):
+    def test_single_module_folds_set_into_one_signal(self):
         options = {
             "options": ["B", "D"],
             "option_texts": {
@@ -87,14 +87,16 @@ class OptionSignalConnectTests(unittest.TestCase):
             options, corpus, fate_scores=fate_scores, connections=connections,
         )
         self.assertEqual(field.get("adjudication_mode"), "multi_strong_set")
-        self.assertFalse(field.get("decisive"))
+        self.assertTrue(field.get("set_folded"))
+        self.assertTrue(field.get("decisive"))
         self.assertIsNone(field.get("winner_label"))
-        self.assertEqual(field.get("winner_indexes") or [], [])
-        self.assertTrue(field.get("ranked_indexes"))
+        self.assertTrue(field.get("winner_signal_id"))
+        self.assertTrue(field.get("winner_indexes"))
         by_label = {g["label"]: g for g in field.get("groups") or []}
         b_set = set(by_label["B"]["member_indexes"] or [])
         d_set = set(by_label["D"]["member_indexes"] or [])
         self.assertEqual(b_set & d_set, set())
+        self.assertEqual(set(field.get("winner_indexes") or []), b_set | d_set)
 
     def test_multi_module_strength_outranks_probe_score(self):
         """Structure strength (weak-link×completeness) beats higher Fate/connect score."""
@@ -139,7 +141,6 @@ class OptionSignalConnectTests(unittest.TestCase):
         self.assertEqual(field.get("winner_label"), "D")
         self.assertTrue(field.get("winner_indexes"))
 
-
     def test_disjoint_option_theses_are_not_similar_groups(self):
         from valhalla_server.sequence_signals import groups_highly_similar
 
@@ -156,6 +157,143 @@ class OptionSignalConnectTests(unittest.TestCase):
             "member_indexes": [2, 24, 25, 26],
         }
         self.assertFalse(groups_highly_similar(left, right))
+
+    def test_no_unique_strength_max_folds_set_to_one_signal(self):
+        """Equal top strength → fold set into one path signal (放行), not invent a letter."""
+        options = {
+            "options": ["B", "D"],
+            "option_texts": {
+                "B": "Ginsberg believes women are discriminated against by the nation and the law.",
+                "D": "Ginsburg does not support providing maternity leave to women alone.",
+            },
+        }
+        corpus = (
+            ["Analysis of legal article"]
+            + ["China ART body line about unmarried women."] * 10
+            + ["Analysis of legal article"]
+            + [
+                "Equal protection and sex discrimination under national law.",
+                "FMLA self-care leave was not geared to women only.",
+            ] * 8
+        )
+        connections = {
+            "B": [(22, 5.0, "signal_similarity"), (24, 4.0, "signal_similarity")],
+            "D": [(23, 9.0, "signal_similarity")],
+        }
+        fate_scores = {"B": 99.0, "D": 1.0}
+        field = selection_energy_field(
+            options, corpus,
+            fate_scores=fate_scores,
+            connections=connections,
+            line_responses={2: 10.0},
+        )
+        by_label = {g["label"]: g for g in field.get("groups") or []}
+        self.assertEqual(
+            float(by_label["B"].get("strength") or 0),
+            float(by_label["D"].get("strength") or 0),
+        )
+        self.assertEqual(field.get("adjudication_mode"), "multi_strong_set")
+        self.assertTrue(field.get("set_folded"))
+        self.assertTrue(field.get("decisive"))
+        self.assertIsNone(field.get("winner_label"))
+        self.assertTrue(field.get("winner_signal_id"))
+        self.assertEqual(set(field.get("winner_indexes") or []), {22, 23, 24})
+
+    def test_folded_set_winner_path_releases_writer(self):
+        from valhalla_server.multi_strength import integrate_official_answer
+
+        field = {
+            "n_modules": 2,
+            "n_groups": 2,
+            "adjudication_mode": "multi_strong_set",
+            "set_folded": True,
+            "winner_signal_id": "sig_folded",
+            "winner_indexes": [10, 11, 20],
+            "ranked_indexes": [10, 11, 20],
+            "groups": [
+                {"label": "B", "signal_id": "sig_b", "member_indexes": [10, 11]},
+                {"label": "D", "signal_id": "sig_d", "member_indexes": [20]},
+            ],
+        }
+        multi = {
+            "field_adjudication": {
+                "kind": "selection_option_field",
+                "adjudication_mode": "multi_strong_set",
+                "set_folded": True,
+                "winner_signal_id": "sig_folded",
+                "winner_indexes": [10, 11, 20],
+                "n_groups": 2,
+                "anti_contamination": False,
+            },
+            "energy_field": field,
+            "indexes": [10, 11, 20],
+        }
+        out = integrate_official_answer(
+            "Q?", ["x"] * 21, {}, {"sources": [10]},
+            {"answer": "D", "model_thought": "D", "winner_fate_answer": {"status": "answered"}},
+            choice_signals={"option_only": True},
+            multi_strength=multi,
+        )
+        self.assertEqual(out.get("decision"), "answer")
+        self.assertEqual(out.get("answer"), "D")
+
+    def test_llm_probe_strong_reference_blocks_writer_flip(self):
+        """LLM probe already judged → strong reference; Writer corpus flip loses."""
+        from valhalla_server.multi_strength import integrate_official_answer
+
+        options = {
+            "is_choice": True,
+            "scheme": "letter",
+            "options": ["A", "B", "C", "D"],
+            "option_texts": {
+                "B": "Sex discrimination under national law.",
+                "D": "Ginsburg does not support maternity leave to women alone.",
+            },
+        }
+        multi = {
+            "field_adjudication": {
+                "kind": "selection_option_field",
+                "adjudication_mode": "multi_strong_set",
+                "set_folded": True,
+                "winner_signal_id": "sig_folded",
+                "winner_indexes": [0, 1],
+                "n_groups": 2,
+                "anti_contamination": False,
+            },
+            "energy_field": {
+                "set_folded": True,
+                "winner_signal_id": "sig_folded",
+                "winner_indexes": [0, 1],
+                "ranked_indexes": [0, 1],
+            },
+            "indexes": [0, 1],
+        }
+        out = integrate_official_answer(
+            "Q?",
+            ["b-heavy line", "d line"],
+            {},
+            {"sources": [0]},
+            {
+                "answer": "B",
+                "model_thought": "B",
+                "winner_fate_answer": {"status": "answered"},
+            },
+            choice_signals={
+                "option_only": True,
+                "options": options,
+                "llm_strong_reference": "D",
+                "llm_probe": {
+                    "ok": True,
+                    "leading": "D",
+                    "option_scores": {"B": 0.2, "D": 0.9},
+                },
+            },
+            multi_strength=multi,
+        )
+        self.assertEqual(out.get("decision"), "answer")
+        self.assertEqual(out.get("fuzzy_refine"), "llm_judgment_strong_reference")
+        self.assertIn("maternity", (out.get("answer") or "").casefold())
+        self.assertNotEqual((out.get("answer") or "").strip(), "B")
 
 
 if __name__ == "__main__":

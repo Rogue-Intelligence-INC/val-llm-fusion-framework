@@ -156,21 +156,12 @@ def compare_multi_strength(question, corpus, *, line_signals=None, responses=Non
             energy_field = selection_energy_field(
                 choice_options, corpus, fate_scores=fate_scores, line_responses=responses,
             )
-        # Adaptive: weak-link thesis may name winners; multi_strong_set keeps the
-        # full connected-member set with no label path. Else try modules.
+        # Selection field is the adjudication contract when options are identified.
+        # Never replace it with a module-winner side path.
         selection_winners = list(energy_field.get("winner_indexes") or [])
-        mode = energy_field.get("adjudication_mode")
         for index in energy_field.get("ranked_indexes") or []:
             if type(index) is int and index not in indexes and 0 <= index < len(corpus):
                 indexes.append(index)
-        if not selection_winners and mode != "multi_strong_set":
-            from valhalla_server.pool_nomination import module_as_integrated_energy_field
-
-            module_field = module_as_integrated_energy_field(corpus, responses)
-            if module_field and module_field.get("winner_indexes"):
-                energy_field = module_field
-                selection_winners = list(module_field.get("winner_indexes") or [])
-        using_modules = (energy_field.get("sequence_kind") == "signal_modules")
         winner = energy_field.get("leader_index")
         winner_indexes = list(
             energy_field.get("winner_indexes")
@@ -178,10 +169,7 @@ def compare_multi_strength(question, corpus, *, line_signals=None, responses=Non
             or ([winner] if type(winner) is int else [])
         )
         field_adjudication = {
-            # Modules reuse integrated_energy_field; grounded options keep selection kind.
-            "kind": (
-                "integrated_energy_field" if using_modules else "selection_option_field"
-            ),
+            "kind": "selection_option_field",
             "option_only": True,
             "winner": winner,
             "winner_label": energy_field.get("winner_label"),
@@ -196,11 +184,14 @@ def compare_multi_strength(question, corpus, *, line_signals=None, responses=Non
             "native_leader": None,
             "corpus_signal_winner": bool(energy_field.get("corpus_signal_winner")),
             "adjudication_mode": energy_field.get("adjudication_mode"),
-            # 反污染 only on a decisive thesis/module winner path — not on a set.
+            "set_folded": bool(energy_field.get("set_folded")),
+            # Folded set is one path signal — no 反污染 exclude of set members.
+            # Thesis unique winner may 反污染 losing theses.
             "anti_contamination": bool(
                 winner_indexes
+                and not energy_field.get("set_folded")
                 and (energy_field.get("n_groups") or 0) >= 2
-                and energy_field.get("adjudication_mode") != "multi_strong_set"
+                and energy_field.get("adjudication_mode") == "weak_link_thesis"
             ),
         }
     elif structure.get("is_sequence"):
@@ -324,10 +315,15 @@ def integrate_official_answer(question, corpus, verification, completion, releas
     Front stages (verify, organize, thought, 补齐) prepare material.
     ``require_complete_verification`` is weighed with supplements — not a second
     emitter. boost/fuzzy are output reference routes; option field is the
-    selection reference path when option_only.
+    selection path; bound LLM probe judgment is strong reference once done.
     """
     from valhalla_server.hybrid import ABSTAIN_TEXT
     from valhalla_server.fuzzy_signals import _compatible_label
+    from valhalla_server.choice_signals import (
+        answer_text_for_option_label,
+        leading_option_from_text,
+        llm_judgment_strong_reference,
+    )
 
     thought = _thought_text(release)
     release = release or {}
@@ -401,8 +397,9 @@ def integrate_official_answer(question, corpus, verification, completion, releas
             "fuzzy_refine": "similar_groups_withhold",
         }
 
-    # Option / corpus field is a selection path: prefer Writer answer on that path.
-    # Never invent / lock the official answer from winner_label alone.
+    # 有胜者（含集合折成的一个信号）→ 放行；无胜者路径才据答.
+    # LLM probe judgment done → 强参考（Writer 不得凭写池正文翻盘字母）.
+    # Never invent / lock the official answer from structure winner_label alone.
     if selection_field and not similar_groups:
         if winner_fate.get("status") == "answered" and (release.get("answer") or "").strip():
             candidate = (release.get("answer") or "").strip()
@@ -419,6 +416,22 @@ def integrate_official_answer(question, corpus, verification, completion, releas
         ):
             candidate = (thought or "").strip()
             refined = "selection_rejected_label_lock"
+        signals = choice_signals if isinstance(choice_signals, dict) else {}
+        options = signals.get("options") if isinstance(signals.get("options"), dict) else {}
+        llm_ref = signals.get("llm_strong_reference") or llm_judgment_strong_reference(
+            llm_probe=signals.get("llm_probe"),
+            option_pack=signals.get("option_signals"),
+            options=options,
+        )
+        if llm_ref:
+            cand_label = leading_option_from_text(candidate or "", options) if options else None
+            if not cand_label and candidate and candidate.strip() == str(llm_ref).strip():
+                cand_label = str(llm_ref).strip()
+            if cand_label != str(llm_ref).strip():
+                candidate = answer_text_for_option_label(
+                    llm_ref, options, fallback=(thought or candidate or llm_ref),
+                )
+                refined = "llm_judgment_strong_reference"
 
     # Membership by standard signal id / source indexes — not word matching.
     release_sources = _as_int_list(release.get("sources"))

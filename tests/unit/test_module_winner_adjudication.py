@@ -1,4 +1,4 @@
-"""Ungrounded options fall back to the global module winner path."""
+"""Selection adjudication is not replaced by a module-winner side path."""
 from __future__ import annotations
 
 import unittest
@@ -7,7 +7,7 @@ from valhalla_server.multi_strength import compare_multi_strength
 
 
 class ModuleWinnerAdjudicationTests(unittest.TestCase):
-    def test_ungrounded_options_use_module_integrated_field(self):
+    def test_selection_field_not_replaced_by_module_winner(self):
         corpus = (
             ["Analysis of legal article"]
             + [f"china body {i} " + ("word " * 20) for i in range(15)]
@@ -29,11 +29,17 @@ class ModuleWinnerAdjudicationTests(unittest.TestCase):
                 },
             },
             "selection_field": {
-                "winner_indexes": [],
+                "kind": "integrated_energy_field",
+                "sequence_kind": "selection_options",
+                "winner_indexes": [10, 11],
                 "winner_label": None,
-                "ranked_indexes": [],
+                "winner_signal_id": "sig_folded_set",
+                "ranked_indexes": [10, 11],
                 "n_groups": 4,
-                "decisive": False,
+                "n_modules": 2,
+                "decisive": True,
+                "set_folded": True,
+                "adjudication_mode": "multi_strong_set",
             },
             "option_groups": [],
         }
@@ -45,14 +51,12 @@ class ModuleWinnerAdjudicationTests(unittest.TestCase):
         )
         adj = multi.get("field_adjudication") or {}
         field = multi.get("energy_field") or {}
-        self.assertEqual(adj.get("kind"), "integrated_energy_field")
-        self.assertEqual(field.get("sequence_kind"), "signal_modules")
-        self.assertTrue(adj.get("winner_indexes"))
-        self.assertTrue(adj.get("anti_contamination"))
-        self.assertGreaterEqual(adj.get("n_groups") or 0, 2)
-        # China probe lines are ranked but not on the Ginsburg winner path.
-        winner = set(adj.get("winner_indexes") or [])
-        self.assertFalse({2, 3} & winner)
+        self.assertEqual(adj.get("kind"), "selection_option_field")
+        self.assertNotEqual(field.get("sequence_kind"), "signal_modules")
+        self.assertEqual(adj.get("adjudication_mode"), "multi_strong_set")
+        self.assertTrue(adj.get("set_folded"))
+        self.assertEqual(adj.get("winner_indexes"), [10, 11])
+        self.assertFalse(adj.get("anti_contamination"))
 
 
 if __name__ == "__main__":

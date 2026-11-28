@@ -6,7 +6,7 @@
 
 ## 1. 一句话
 
-Fate 只负责放出；Valhalla 用**语料结构**切模块、算能量、提名写池；选项论题用 **Fate/Jaccard 连接**接地；裁决按「结构强度优先、分数次之」；Writer 在选中路径上作答；选项字母永不直接当作答案。
+Fate 只负责放出；Valhalla 用**语料结构**切模块、算能量、提名写池；选项论题用 **Fate/Jaccard 连接**接地；裁决按「结构强度优先」；**有唯一论题胜者则放行**；无唯一胜者则将**集合信号折成一个路径信号再放行**；完全无路径才据答；**LLM probe 判定做完即为强参考**（Writer 不得凭写池正文翻盘字母）；结构 `winner_label` 永不直接当作答案；boost/fuzzy 仅输出参考。
 
 ---
 
@@ -22,7 +22,10 @@ flowchart TD
   O --> W[Writer thought]
   W --> C[structure 补齐]
   C --> M[multi_strength + winner path]
-  M --> E[Fate emit official answer]
+  M --> L{LLM probe<br/>strong ref?}
+  L -->|yes + letter conflict| R[restore probe judgment]
+  L -->|agree / no probe| E[Fate emit]
+  R --> E
 ```
 
 写池是**单一集合**，通道并列进入，无暗区旁路：
@@ -102,21 +105,41 @@ flowchart LR
 - 多模块且有探针时：选项强度 = 其成员所在**主模块**的 `structure_complexity_energy`（结构优先）。
 - 否则：强度退回预分 / 连接质量和（供集合进池，不单独挑赢家）。
 
-### 4.3 自适应裁决
+### 4.3 自适应裁决（有胜者放行 / 无胜者据答）
 
 | 条件 | 模式 | 行为 |
 |------|------|------|
-| ≥2 模块且有探针 | `weak_link_thesis` | 按结构强度可 decisive；`winner_label` 仅路径身份 |
-| 否则 | `multi_strong_set` | 不按论题排序出赢家；接地成员进集合 |
-| 无接地成员 | `ungrounded` | 无路径 |
+| ≥2 模块且有探针，且有**唯一**结构强度最大 | `weak_link_thesis` | decisive；`winner_label` 仅路径身份；**放行** |
+| 无唯一最大（顶名强度相同 / 单模块 / 无探针对比） | `multi_strong_set` + **`set_folded`** | **集合成员折成一个 `sig_group_` 路径信号** → 有路径则**放行**；`winner_label = None` |
+| 无接地成员 | `ungrounded` | 无路径 → **据答** |
 
-成员索引集不相交的两组论题**不**判为 similar。
+要点：
 
-### 4.4 答案禁令
+- 不发明选项字母赢家；不用 `pre_score` 在同强度论题间决胜。
+- 集合折信号 = 一条胜者路径（`winner_indexes` = 并集成员），不是据答旁路。
+- 没有「打平」特判，也没有选项裁决后再跳模块赢家的旁路。成员不相交 ≠ similar。
 
-- `winner_label` / 选项字母：**永不**写入官方答案。
+```mermaid
+flowchart TD
+  F[selection_energy_field] --> U{unique structural max?}
+  U -->|yes| T[weak_link_thesis<br/>release path]
+  U -->|no| S[fold set → one sig_group_]
+  S --> P{path members?}
+  P -->|yes| R[release folded path]
+  P -->|no| A[abstain]
+```
+
+### 4.4 参考层级与答案禁令
+
+| 通道 | 角色 |
+|------|------|
+| 结构 `winner_label` | **路径身份 only** — 永不写入官方答案 |
+| boost / fuzzy joint pack | **输出参考** — 不发明选择强度、不锁字母 |
+| **LLM probe 判定**（`leading` / unique max scores） | **强参考** — 判定做完后，Writer 不得凭写池正文翻成别的字母 |
+| Writer on path | 在放行路径上作答；若与 probe 字母冲突 → 恢复 probe 判定正文 |
+
 - 仅 numbered / assign 类结构 readout 可作形式 hint（集合题）。
-- Selection 路径上答案只来自 Writer。
+- `llm_strong_reference` 由 `collect_official_signals` 写出；`apply_winner_fate_answer` / `integrate_official_answer` 共同执行。
 
 ---
 
@@ -125,11 +148,12 @@ flowchart LR
 | 文件 | 职责 |
 |------|------|
 | `pool_nomination.py` | 模块切分、能量、写池提名 |
-| `choice_signals.py` | 连接、selection field、自适应裁决 |
-| `evidence.py` | 早选择 + nominator；label 禁令 |
-| `multi_strength.py` | 多强比较与路径应用 |
+| `choice_signals.py` | 连接、selection field、集合折信号、`llm_judgment_strong_reference` |
+| `evidence.py` | 早选择 + nominator；path Writer；LLM 强参考；label 禁令 |
+| `multi_strength.py` | 多强比较；integrate 时强制 LLM 强参考 |
 | `sequence_signals.py` | 组相似度、VAR / numbered |
 | `evidence_completion.py` | candidate 优先 includes |
+| `tools/run_one_choice_item.py` | 单题 longbench choice 重放 |
 | `tools/run_failed_types_two_each.py` | 失败族两题重放 |
 
 ---
@@ -137,7 +161,8 @@ flowchart LR
 ## 6. 重放
 
 ```powershell
-python -m unittest tests.unit.test_pool_nomination tests.unit.test_option_signal_connect tests.unit.test_selection_label_never_answers tests.unit.test_module_winner_adjudication -q
+python -m unittest tests.unit.test_pool_nomination tests.unit.test_option_signal_connect tests.unit.test_selection_label_never_answers tests.unit.test_module_winner_adjudication tests.unit.test_choice_signals -q
+python tools/run_one_choice_item.py 66f2e0bc821e116aacb2bf37 output/one-choice-<tag>
 python tools/run_failed_types_two_each.py --out output/failed-types-two-each-<tag>
 ```
 
@@ -145,9 +170,9 @@ python tools/run_failed_types_two_each.py --out output/failed-types-two-each-<ta
 
 ---
 
-## 7. 当前实测快照（自然结构行为）
+## 7. 当前实测快照
 
-Harness：failed-types two-each（choice×2 + niah×2 + cwe×2 + vt×2）
+Harness：failed-types two-each（自然结构基线）+ 单题 D（LLM 强参考后）
 
 | Family | 结果 |
 |--------|------|
@@ -157,7 +182,15 @@ Harness：failed-types two-each（choice×2 + niah×2 + cwe×2 + vt×2）
 | longbench_choice | 1/2（C 对；D 错为 B） |
 | **合计** | **7/8** |
 
-本地产物目录：`output/failed-types-two-each-natural-arch-20261128-132020`（不入库）。
+单题 D（`66f2e0bc…`，`output/one-choice-d-llm-strong-ref`）：
+
+| 项 | 值 |
+|----|-----|
+| gold | D |
+| answer / thought | B |
+| LLM probe | leading **B**（B=1.0，D=0.0） |
+| `set_folded` | true（已放行） |
+| 结论 | 强参考跟的是 probe=B；错在 **LLM 判定本身**，不是 Writer 翻盘 |
 
 ---
 
@@ -169,36 +202,23 @@ Gold：**D**（Ginsburg 不支持「仅对女性的产假」叙事）
 
 ### 8.1 不是什么问题
 
-- 不是暗区粘连：China / Ginsburg 已分成多个模块（本跑 `n_modules = 4`）。
-- 不是 label lock：`winner_label` 只作路径身份；官方答案来自 Writer（thought 亦为 B）。
-- 不是写池没进 Ginsburg：赢家路径 indexes 落在 Ginsburg 半边（约 45–95）。
+- 不是暗区粘连：China / Ginsburg 已分成多个模块（`n_modules = 4`）。
+- 不是 label lock：`winner_label` 只作路径身份。
+- 不是写池没进 Ginsburg：路径 indexes 含 Ginsburg 半边（约 45–95）及 D 成员（43）。
+- 不是「无胜者却硬答」：B/D 同强度 → **集合折成一信号并放行**（设计如此）。
+- 不是 Writer 翻盘强参考：probe leading = B，与 thought/answer 一致。
 
-### 8.2 实际机制
+### 8.2 结构侧（为何折集合）
 
-实测 selection field（`weak_link_thesis`）：
+| 选项 | 结构强度 | 连接质量和 | 成员数 |
+|------|----------|------------|--------|
+| **B** | 54.95 | **273** | **39** |
+| **D** | 54.95 | 7 | 1 |
 
-| 选项 | 结构强度 | 连接质量和 | 成员数 | 主模块 weak_link |
-|------|----------|------------|--------|------------------|
-| **B** | 54.95 | **273** | **39** | 1.0 |
-| **D** | 54.95 | 7 | 1 | 1.0 |
-| A | 38.31 | 75 | 9 | ~0.90 |
-| C | 38.31 | 30 | 3 | ~0.90 |
+同模块 → 无唯一结构最大 → `set_folded` 路径（不发明字母）。
 
-1. **B 与 D 落在同一高能量 Ginsburg 模块** → 结构强度完全相同（强度 = 主模块能量，不论题特异度）。
-2. 强度打平后，排序次键是 **`pre_score` / 连接质量和** → B 的泛化「平等/歧视」表述连上大量 Ginsburg 行（39 行 / 273），D 的「产假/非仅女性」表述只连上 1 行 / 7。
-3. 裁决因此 **decisive 选 B 路径**；Writer 在该路径上读出 **B**，与 probe/thought leading 一致。
+### 8.3 当前设计行为（已实现）
 
-```mermaid
-flowchart TD
-  BD["B 与 D 同属 Ginsburg 模块"] --> EQ["结构强度相等"]
-  EQ --> TB["次键: connect / pre_score"]
-  TB --> WIN["B 连接面远宽于 D"]
-  WIN --> PATH["winner path = B 成员"]
-  PATH --> W["Writer → B"]
-```
-
-### 8.3 根因一句话
-
-**结构强度按模块算，不能区分同模块内的两个论题；退回连接质量和时，宽泛论题 B 压过精确论题 D；Writer 跟随宽泛路径。**
-
-下一步若要修，应落在「同模块内论题如何用连接特异性分胜负」或「Writer 在多论题并存时的读义」，而不是再加绝对地板参数。
+1. 无唯一结构最大 → 集合折成一个路径信号 → **放行**（有成员）。
+2. LLM probe 判定做完 → **强参考**；本跑 probe=B → 放出 B。
+3. 残差：bound 模型在本题上的选项判定为 B，与 gold D 不一致。

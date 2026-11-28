@@ -9,7 +9,9 @@ plain token overlap only when unbound. Adjudication and module energy are
 structural contrasts (relative frequency, weak_link×completeness, probe≻org)
 — no hand-tuned floors, stems, aliases, or score blends.
 
-Diagnostic thought/probe packs remain output reference only.
+boost / fuzzy packs are output reference only. Bound LLM probe judgment, once
+done, is a **strong reference** on a released selection path — Writer must not
+flip the letter against it from corpus-mass re-reading.
 
 VALHALLA_TEST_JOINT_SIGNAL_STRENGTHEN is a named test-time flag for label-only
 items. It must not become a product default.
@@ -161,6 +163,68 @@ def boost_line_signals(question: str, corpus, responses=None, limit: int = 16) -
         })
     ranked.sort(key=lambda item: (-item["boost"], item["index"]))
     return ranked[:limit]
+
+
+def llm_judgment_strong_reference(
+    *,
+    llm_probe: dict[str, Any] | None = None,
+    option_pack: dict[str, Any] | None = None,
+    options: dict[str, Any] | None = None,
+) -> str | None:
+    """Bound LLM option judgment → strong reference label (not boost/fuzzy).
+
+    Prefer explicit probe ``leading`` / unique max ``option_scores``. Thought
+    alone is ordinary Writer content, not this strong-reference channel.
+    Structure ``winner_label`` never feeds this helper.
+    """
+    labels = [str(item).strip() for item in list((options or {}).get("options") or []) if str(item).strip()]
+    label_set = set(labels)
+    probe = llm_probe if isinstance(llm_probe, dict) else {}
+    if probe.get("ok"):
+        leading = probe.get("leading")
+        if leading is not None and str(leading).strip() in label_set:
+            return str(leading).strip()
+        scores = probe.get("option_scores") or probe.get("scores") or {}
+        if isinstance(scores, dict) and scores:
+            ranked: list[tuple[float, str]] = []
+            for label, raw in scores.items():
+                key = str(label).strip()
+                if key not in label_set:
+                    continue
+                try:
+                    ranked.append((float(raw), key))
+                except (TypeError, ValueError):
+                    continue
+            if ranked:
+                ranked.sort(key=lambda row: (-row[0], row[1]))
+                top, second = ranked[0][0], ranked[1][0] if len(ranked) > 1 else None
+                if second is None or top > second:
+                    return ranked[0][1]
+    pack = option_pack if isinstance(option_pack, dict) else {}
+    probe_leading = pack.get("probe_leading")
+    if probe_leading is not None and str(probe_leading).strip() in label_set:
+        return str(probe_leading).strip()
+    return None
+
+
+def answer_text_for_option_label(
+    label: str | None,
+    options: dict[str, Any] | None = None,
+    *,
+    fallback: str | None = None,
+) -> str:
+    """Materialize LLM strong-reference label into answer text (body preferred)."""
+    if not label:
+        return (fallback or "").strip()
+    key = str(label).strip()
+    texts = dict((options or {}).get("option_texts") or {})
+    body = (texts.get(key) or "").strip()
+    if body:
+        return f"{key}. {body}" if not body.upper().startswith(f"{key.upper()}.") else body
+    prior = (fallback or "").strip()
+    if prior:
+        return prior
+    return key
 
 
 def leading_option_from_text(text: str, options: dict[str, Any]) -> str | None:
@@ -684,12 +748,12 @@ def selection_energy_field(
 ) -> dict[str, Any]:
     """Adaptive option adjudication.
 
-    - ≥2 modules + probe → weak-link thesis energy may name a winner path.
-    - Otherwise weak-link is unused → **no thesis sort**: all connected members
-      stay a multi-strong signal set (Writer / 多强比), no ``winner_label``.
+    - Unique structural max → weak-link thesis winner path.
+    - No unique max → multi-strong **set folds into one signal** (path), then 放行.
+    - No grounded members → ungrounded (据答 upstream if still no winner).
     """
     from valhalla_server.pool_nomination import detect_signal_modules
-    from valhalla_server.sequence_signals import groups_highly_similar
+    from valhalla_server.sequence_signals import field_group_signal_id, groups_highly_similar
 
     corpus = list(corpus or [])
     groups = build_selection_option_groups(
@@ -713,12 +777,12 @@ def selection_energy_field(
     n_modules = len(detect_signal_modules(corpus))
     # Adaptive gate: thesis winner only when weak-link structure energy applies.
     weak_link_thesis = bool(n_modules >= 2 and native_probe and grounded)
-    # 强度优先于打分: structure strength first, Fate/connect score only breaks ties.
+    # 强度优先于打分: only a unique structural max is a winner.
+    # No pre_score break; no special "tie" mode — no unique max → multi_strong_set.
     ranked = sorted(
         groups,
         key=lambda row: (
             -float(row.get("strength") or 0.0),
-            -float(row.get("pre_score") or 0.0),
             0 if row.get("member_indexes") else 1,
             row.get("label") or "",
         ),
@@ -788,22 +852,52 @@ def selection_energy_field(
             "adjudication_mode": "ungrounded",
         }
 
-    if not weak_link_thesis:
-        # Single module / no probe contrast: 集合强信号 — no thesis sort winner.
+    def _fold_set_to_one_signal(indexes: list[int]) -> dict[str, Any]:
+        """集合信号 → 一个 sig_group_ 路径（有胜者路径则放行）."""
+        members = [index for index in indexes if type(index) is int]
+        if not members:
+            return {
+                **base,
+                "leader_index": None,
+                "winner_group_id": None,
+                "winner_signal_id": None,
+                "winner_label": None,
+                "winner_indexes": [],
+                "ranked_indexes": [],
+                "similar_groups": False,
+                "similar_group_ids": [],
+                "decisive": False,
+                "adjudication_mode": "ungrounded",
+                "set_folded": False,
+            }
+        sid = field_group_signal_id(members, corpus)
+        # Rebind member → folded signal id for path membership checks.
+        folded_index_signal = {index: sid for index in members}
+        folded_nodes = [
+            {**row, "signal_id": sid, "group_id": sid}
+            for row in nodes
+            if row.get("index") in folded_index_signal
+        ]
         return {
             **base,
-            "leader_index": None,
-            "winner_group_id": None,
-            "winner_signal_id": None,
-            "winner_label": None,
-            "winner_indexes": [],
-            # All connected members enter the multi-strong set / write pool.
-            "ranked_indexes": ranked_indexes,
+            "index_signal_ids": folded_index_signal,
+            "nodes": folded_nodes,
+            "leader_index": members[0],
+            "winner_group_id": sid,
+            "winner_signal_id": sid,
+            "winner_label": None,  # path is the folded set signal, not an option letter
+            "winner_indexes": members,
+            "ranked_indexes": members,
             "similar_groups": False,
             "similar_group_ids": [],
-            "decisive": False,
+            "decisive": True,
             "adjudication_mode": "multi_strong_set",
+            "set_folded": True,
         }
+
+    if not weak_link_thesis:
+        # Single module / no probe contrast: fold the set into one path signal.
+        return _fold_set_to_one_signal(ranked_indexes)
 
     winner = None
     runner_up = None
@@ -815,14 +909,30 @@ def selection_energy_field(
                 runner_up = group
                 break
     winner_strength = float((winner or {}).get("strength") or 0.0)
-    # Decisive from positive structural strength + grounded members — no absolute floor.
-    decisive = bool(winner and winner.get("member_indexes") and winner_strength > 0)
-    similar = bool(
-        decisive and winner and runner_up and groups_highly_similar(winner, runner_up)
+    runner_strength = float((runner_up or {}).get("strength") or 0.0)
+    # Unique structural max → thesis path; otherwise fold the competing set.
+    unique_leader = bool(
+        winner
+        and winner.get("member_indexes")
+        and winner_strength > 0
+        and (runner_up is None or winner_strength > runner_strength)
     )
-    winner_sid = (winner or {}).get("signal_id") or (winner or {}).get("group_id") if decisive else None
-    winner_label = (winner or {}).get("label") if decisive and not similar else None
-    winner_indexes = list((winner or {}).get("member_indexes") or []) if decisive and not similar else []
+    if not unique_leader:
+        return _fold_set_to_one_signal(ranked_indexes)
+    similar = bool(
+        winner and runner_up and groups_highly_similar(winner, runner_up)
+    )
+    if similar:
+        # Similar theses: fold both into one signal rather than inventing a letter.
+        merged = []
+        for group in (winner, runner_up):
+            for index in (group or {}).get("member_indexes") or []:
+                if type(index) is int and index not in merged:
+                    merged.append(index)
+        return _fold_set_to_one_signal(merged or ranked_indexes)
+    winner_sid = (winner or {}).get("signal_id") or (winner or {}).get("group_id")
+    winner_label = (winner or {}).get("label")
+    winner_indexes = list((winner or {}).get("member_indexes") or [])
     return {
         **base,
         "leader_index": winner_indexes[0] if winner_indexes else None,
@@ -831,16 +941,11 @@ def selection_energy_field(
         "winner_label": winner_label,
         "winner_indexes": winner_indexes,
         "ranked_indexes": ranked_indexes,
-        "similar_groups": similar,
-        "similar_group_ids": (
-            [
-                (winner or {}).get("signal_id") or (winner or {}).get("group_id"),
-                (runner_up or {}).get("signal_id") or (runner_up or {}).get("group_id"),
-            ]
-            if similar else []
-        ),
-        "decisive": bool(decisive and not similar and winner_indexes),
+        "similar_groups": False,
+        "similar_group_ids": [],
+        "decisive": bool(winner_indexes),
         "adjudication_mode": "weak_link_thesis",
+        "set_folded": False,
     }
 
 
@@ -915,9 +1020,9 @@ def collect_official_signals(
         )
         option_only = True
         if selection_field.get("winner_label"):
+            # Field winner is path identity only — do not overwrite LLM leading.
             option_pack = {
                 **option_pack,
-                "leading": selection_field.get("winner_label"),
                 "field_leading": selection_field.get("winner_label"),
             }
     elif selection_options_identified(options):
@@ -925,6 +1030,11 @@ def collect_official_signals(
         selection_field = selection_energy_field(
             options, corpus, fate_scores=fate_scores, line_responses=line_responses,
         )
+    llm_ref = llm_judgment_strong_reference(
+        llm_probe=llm_probe if isinstance(llm_probe, dict) else None,
+        option_pack=option_pack,
+        options=options,
+    )
     return {
         "is_choice": bool(options.get("is_choice")),
         "options": options,
@@ -933,10 +1043,15 @@ def collect_official_signals(
         "selection_field": selection_field,
         "option_fate_scores": dict(fate_scores),
         "option_only": option_only,
+        "llm_strong_reference": llm_ref,
         "output_reference": {
             "boost_fuzzy": True,
             "option_path": True,
-            "note": "boost/fuzzy are output reference routes; option field is selection reference",
+            "llm_judgment": True,
+            "note": (
+                "boost/fuzzy = output reference; option field = selection path; "
+                "LLM probe judgment = strong reference once done"
+            ),
         },
         "line_signals": line_signals,
         "llm_probe": None if not llm_probe else {
@@ -944,6 +1059,7 @@ def collect_official_signals(
             "is_choice": llm_probe.get("is_choice"),
             "leading": llm_probe.get("leading"),
             "options": list(llm_probe.get("options") or []),
+            "option_scores": dict(llm_probe.get("option_scores") or {}),
         },
         "strengthen_indexes": (
             [] if option_only else strong_capture_indexes(line_signals)

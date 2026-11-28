@@ -14,9 +14,12 @@ from valhalla_server.evidence_completion import (
 )
 from valhalla_server.fate_combination import isolated_source_signal
 from valhalla_server.choice_signals import (
+    answer_text_for_option_label,
     collect_official_signals,
     infer_choice_options,
     joint_signal_strengthen_enabled,
+    leading_option_from_text,
+    llm_judgment_strong_reference,
     looks_like_selection_question,
     run_choice_probe,
 )
@@ -333,7 +336,7 @@ def _merge_reinforcement_sources(organized, corpus, completion):
 
 
 def apply_winner_fate_answer(question, corpus, release, multi_strength, organized=None,
-                            fuzzy_analysis=None):
+                            fuzzy_analysis=None, choice_signals=None):
     """Select the winner-signal write path; the bound Writer LLM answers.
 
     This is a selection path, not a solo Valhalla answerer. Probe scores +
@@ -341,6 +344,8 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
     members stay out of the pool. Structural readout (numbered / VAR) may
     supply set-style answers. Selection ``winner_label`` is path identity
     only — never copied into the official answer (no label lock).
+    Bound LLM probe judgment is strong reference once done: Writer may write
+    on the path but must not flip the letter against that judgment.
     Fuzzy / similar-group cases skip this rewrite.
     """
     del fuzzy_analysis  # reserved: similar-group skip uses adjudication only
@@ -469,12 +474,30 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
         writer_status = "abstained" if isinstance(proposal, dict) else "empty"
 
     # Structural readout may supply set-style answers (cwe/vt). Selection paths
-    # always take Writer text — never winner_label / bare option letter.
+    # take Writer text, then LLM probe strong reference if Writer flipped.
+    # Never copy structure winner_label into the official answer.
     if selection_field:
         answer = writer_answer
     else:
         answer = path_hint or writer_answer
-    if winner_label and answer == str(winner_label).strip() and selection_field:
+    llm_ref_used = False
+    if selection_field:
+        signals = choice_signals if isinstance(choice_signals, dict) else {}
+        options = signals.get("options") if isinstance(signals.get("options"), dict) else None
+        if not options:
+            options = infer_choice_options(question, corpus)
+        llm_ref = signals.get("llm_strong_reference") or llm_judgment_strong_reference(
+            llm_probe=signals.get("llm_probe"),
+            option_pack=signals.get("option_signals"),
+            options=options,
+        )
+        if llm_ref:
+            writer_label = leading_option_from_text(answer or "", options)
+            if writer_label != str(llm_ref).strip():
+                prior = (release.get("model_thought") or writer_answer or "").strip()
+                answer = answer_text_for_option_label(llm_ref, options, fallback=prior or llm_ref)
+                llm_ref_used = True
+    if winner_label and answer == str(winner_label).strip() and selection_field and not llm_ref_used:
         # Writer echoed only the path letter with no body — keep as Writer output,
         # but never treat it as a Valhalla label lock (path_hint_used stays false).
         pass
@@ -513,8 +536,11 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
             "signal_id": winner_signal_id,
             "sources": ordered,
             "method": (
+                "llm_judgment_strong_reference" if llm_ref_used
+                else (
                 "valhalla_correct_on_winner_path" if path_hint and not selection_field
                 else "writer_on_winner_path"
+                )
             ),
             "writer_status": writer_status,
             "path_hint_used": bool(path_hint) and not selection_field,
@@ -793,7 +819,7 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
     # Decisive winner signal: Fate writes from that signal's complete content.
     release, winner_answered = apply_winner_fate_answer(
         question, corpus, release, multi_strength,
-        organized=organized, fuzzy_analysis=fuzzy,
+        organized=organized, fuzzy_analysis=fuzzy, choice_signals=signals,
     )
     if winner_answered:
         completion = {
