@@ -1,6 +1,14 @@
 # Official Ask — 信号模块与选择裁决（技术说明）
 
-本文只描述**当前** Official Ask 的结构行为与实现要点，不对照历史版本。
+| | |
+|--|--|
+| **版本** | **v20261128.2** |
+| **角色** | 当前链路**唯一**架构详述（以本文为准） |
+| **分支** | `feat/mcq-option-signals-temp-joint-strength-20261127` |
+| **日总结** | [`docs/releases/daily-work-20261128.md`](releases/daily-work-20261128.md) |
+| **发布摘要** | [`docs/releases/official-ask-v20261128.md`](releases/official-ask-v20261128.md)（分数/变更索引；不重复本文） |
+
+本文只描述**当前** Official Ask 结构行为。变更请升小版本号（如 `.3`），勿另开平行详述文档。
 
 ---
 
