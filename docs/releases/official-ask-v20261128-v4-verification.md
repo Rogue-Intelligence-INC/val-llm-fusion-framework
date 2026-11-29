@@ -36,6 +36,23 @@ Choice 逐项：
 单题 D 复跑：`python tools/run_one_choice_item.py 66f2e0bc821e116aacb2bf37 output/one-choice-v4-20261130`，
 结果与 8 题重放一致（answer B、thought B、`strict_label_correct=false`、`adjudication_kind=selection_option_field`）。
 
+### 1b. 小模型对照（非官方绑定）
+
+同一 8 题改用 smoke 档位 `qwen2.5-0.5b` @ `http://127.0.0.1:18083/v1`
+（GGUF：`C:\Users\jouly\Ai\models\qwen2.5-0.5b-q4_k_m.gguf`，`-c 40960`），
+输出目录 `output/failed-types-two-each-v4-small-qwen05-20261130`。
+运行 06:41:39 → 06:43:47（约 2 分钟），100 次调用、0 error。
+
+| Family | 结果 |
+|--------|------|
+| niah (32768) | 0/2（均 `decision=abstain`，Fate 正确拒答而非编造） |
+| cwe (4096) | 2/2 |
+| vt (4096) | 2/2 |
+| longbench_choice | 0/2（C→A；D→A） |
+| **合计** | **4/8** |
+
+该轮只是速度/能力对照，不替换 official 绑定（24B）的 6/8 结果；小模型在长上下文 NIAH 上选择 abstain，未产出答案。
+
 ## 2. 严格验证（synthetic pilot）
 
 命令：
@@ -73,4 +90,5 @@ python tests/run_validation.py --run-dir tests/validation_runs/v4-20261130-r1 --
 
 - v4 现行架构 = Fate 独占 emit/abstain、LLM process 只发信号、Writer emitter 取消。
 - v4 本次 8 题为 **6/8**，比 v2 历史 7/8 少一题；不能宣称 v4 已复现或超过 7/8。
+- 小模型对照为 **4/8**（NIAH 两题主动 abstain、choice 仍错），只说明速度优势，不能替代 official 24B 绑定结果。
 - 严格验证框架本身跑通（VALID、0 error），但 Fate 臂 synthetic holdout 只有 0.35，且 answered risk 0.615；这是待改进的实测短板，不由文档抹平。
