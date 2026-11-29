@@ -13,17 +13,27 @@ forward.
 ## Public interface
 
 ```python
-from valhalla_server.model_binding import Binding, bind, unbind, current, status, health, complete
+from valhalla_server.model_binding import (
+    Binding, bind, bind_local, bind_profile, ensure_bound,
+    unbind, current, status, health, list_models, complete, token_count,
+)
 
 # Bind (process-global; one official model at a time)
 bind(model="mistral-24b-valhalla-q4",
      base_url="http://127.0.0.1:18082/v1",
      protocol="openai_compatible")
 
-current()   # Binding(...)
-status()    # {model, base_url, protocol, source, bound} — no secrets
-health()    # True if the bound endpoint responds
-complete(messages, temperature=0, max_tokens=192, response_format=None)
+# Named local profiles (no call-site rewrite when swapping for speed tests)
+bind_profile("official")  # 24B @ :18082
+bind_profile("smoke")     # qwen2.5-0.5b @ :18083
+ensure_bound(profile="smoke", require_health=True)
+
+current()      # Binding(...)
+status()       # {model, base_url, protocol, source, bound, has_api_key} — no secrets
+health()       # True if the bound endpoint responds
+list_models()  # OpenAI-compatible /v1/models discovery
+complete(messages, temperature=0, max_tokens=192, response_format=None,
+         timeout=None, retries=None)  # finish_reason on Completion
 token_count(text)  # optional packing helper; does not raise n_ctx
 ```
 
@@ -43,6 +53,11 @@ Preferred environment:
 VALHALLA_MODEL=mistral-24b-valhalla-q4
 VALHALLA_MODEL_BASE_URL=http://127.0.0.1:18082/v1
 VALHALLA_MODEL_PROTOCOL=openai_compatible
+# optional:
+VALHALLA_MODEL_API_KEY=...          # sent as Authorization: Bearer …
+VALHALLA_MODEL_TIMEOUT=50           # complete() default seconds
+VALHALLA_MODEL_RETRIES=2            # transient network/5xx retries
+VALHALLA_MODEL_PROFILE=smoke        # or official; used by ensure_bound / runners
 ```
 
 Or a JSON file at `VALHALLA_MODEL_BINDING`, or `data/model_binding.json` if
@@ -112,29 +127,30 @@ same binding.
   answers and makes the final answer/abstain decision. This is not ValhallaBase
   hidden-state forward, and the official local entry does not materialize
   or start `valhalla-fused-v1` / `unified-core-v1`.
-- **Official writer:** `evidence_completion.local_answer` goes through
-  `complete()` on the same binding once after Fate organizes the evidence.
-  Fate's own primary output, source nominations, joint candidate and signal
-  groups participate in this completion; fuzzy readout does not erase its
-  primary output. The model completes or corrects the architectural proposal,
-  and Fate integrates the result before release.
-  There is no separate `local_judge` selection/recheck on the default path.
-  Source arrays have no count limit; context capacity still applies.
-- **Structured questions:** need detection may nominate assignment/list records
-  and clarify the operative question. Python never counts words, resolves
-  chains, fills an empty model answer, or replaces a written model answer.
-  Every question uses bound-model Fate probes and the scheduled model writer;
-  Fate makes the final answer/abstain decision. A model failure cannot fall
-  back to a Python-computed answer.
+- **Official completion is not an emitter (v20261128.4):** there is no Writer
+  answer emitter on the official ask path (`release.writer_cancelled=True`).
+  `evidence_completion.complete()` remains an evidence organization / supplement
+  step (`local_judge`, `CANONICAL_RECHECK`, `synthesize=False`); its output is
+  only an input to `fate_coverage.decide_official_output`, the sole answer /
+  abstain authority. Source arrays have no count limit; context capacity still
+  applies.
+- **Structured questions:** Fate passively detects the answer set
+  (`fate_answer_set.detect_fate_answer_set`: discrete / open_span /
+  fuzzy_opposition / none) without a `looks_like` gate. Python never counts
+  words, resolves chains, fills an empty model answer, or replaces Fate's
+  answer. Every question uses bound-model Fate probes; the bound LM's LLM
+  process is signal-only and cannot fall back to a Python-computed answer.
 - **Evaluation arms:** historical smoke runners execute Boost and no-Boost
   separately for comparison. Two arm records are not two official asks.
-- **Fuzzy joint readout:** the existing `run_choice_probe` runs before the
-  writer, retaining per-line option support. `analyze_fuzzy_signals` compares
-  independent clue groups, including coalitions that challenge a sharp peak.
-  The existing `local_answer` receives all competing groups and their source
-  mappings; Fate still controls final emission. Repeated evidence patterns
-  cannot gain independent mass. Scores never supply an answer when the model
-  abstains or fails. This reuses the existing bound-model signal path; it
-  does not manufacture native Stem/Tile geometry or add a separate analyzer.
+- **Fuzzy / joint signals:** `verify` no longer calls `run_choice_probe`.
+  `process_question_with_llm` analyzes option vs content vs ask-core and emits
+  signals for every question; `collect_official_signals` blends Fate whole-ask
+  boost, LLM process scores and a writer-rating metric into one `joint` pack
+  (`blend_joint_scores`). `llm_judgment_strong_reference()` is a deprecated
+  no-op returning `None`; no LLM score locks a path or overrides Fate.
+  `analyze_fuzzy_signals` still compares clue coalitions, and schema-parroting
+  placeholders are stripped before they can reach a content field. Repeated
+  evidence patterns cannot gain independent mass. Scores never supply an answer
+  when Fate abstains or the model fails.
 - **Unchanged comparison arm:** `hybrid.resolve()` is not part of the
   official path and is not modified.

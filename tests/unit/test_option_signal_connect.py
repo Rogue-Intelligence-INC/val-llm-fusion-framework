@@ -35,7 +35,10 @@ class OptionSignalConnectTests(unittest.TestCase):
         self.assertIn(2, members)
         self.assertNotIn(3, members)
 
-    def test_pre_score_not_flat_when_connections_differ(self):
+    def test_pre_score_is_whole_ask_equation_output(self):
+        """Option strength is Fate equation on whole ask — not line connect sums."""
+        from unittest import mock
+
         options = {
             "options": ["B", "D"],
             "option_texts": {
@@ -49,18 +52,19 @@ class OptionSignalConnectTests(unittest.TestCase):
             "Congress avoided a package geared to women only; FMLA self-care leave reflects Ginsburg's view.",
             "Justice Ginsburg made sense of the self-care provisions of the FMLA.",
         ]
-        scores = fate_option_native_scores(
-            "What can be drawn from the documents?\nB. ...\nD. ...\n",
-            options,
-            corpus,
-        )
-        self.assertTrue(scores)
-        # Either a single connected thesis wins, or strengths are differentiated.
-        if len(scores) == 1:
-            self.assertIn(next(iter(scores)), {"B", "D"})
-            self.assertGreater(next(iter(scores.values())), 0)
-        else:
-            self.assertGreater(max(scores.values()), min(scores.values()))
+        with mock.patch("valhalla_server.model_binding.status", return_value={"bound": True}):
+            with mock.patch(
+                "valhalla_server.bound_fate.score_lines",
+                return_value=({0: 2.0, 1: 9.0}, []),
+            ):
+                scores = fate_option_native_scores(
+                    "What can be drawn from the documents?\nB. ...\nD. ...\n",
+                    options,
+                    corpus,
+                )
+        self.assertEqual(scores.get("D"), 9.0)
+        self.assertEqual(scores.get("B"), 2.0)
+        self.assertGreater(scores["D"], scores["B"])
 
     def test_single_module_folds_set_into_one_signal(self):
         options = {
@@ -158,8 +162,8 @@ class OptionSignalConnectTests(unittest.TestCase):
         }
         self.assertFalse(groups_highly_similar(left, right))
 
-    def test_no_unique_strength_max_folds_set_to_one_signal(self):
-        """Equal top strength → fold set into one path signal (放行), not invent a letter."""
+    def test_equal_strength_unequal_set_mass_picks_set_individual(self):
+        """Equal structural strength → compare set fate mass; unique set individual wins."""
         options = {
             "options": ["B", "D"],
             "option_texts": {
@@ -192,12 +196,48 @@ class OptionSignalConnectTests(unittest.TestCase):
             float(by_label["B"].get("strength") or 0),
             float(by_label["D"].get("strength") or 0),
         )
+        self.assertEqual(field.get("adjudication_mode"), "weak_link_thesis")
+        self.assertFalse(field.get("set_folded"))
+        self.assertEqual(field.get("winner_label"), "B")
+        self.assertEqual(set(field.get("winner_indexes") or []), {22, 24})
+        self.assertEqual(field.get("judgment_flow_label"), "B")
+
+    def test_full_set_metric_tie_folds_path_keeps_top_judgment_flow(self):
+        """Full set-individual tie → fold path for 放行; judgment stays on top set."""
+        options = {
+            "options": ["B", "D"],
+            "option_texts": {
+                "B": "Ginsberg believes women are discriminated against by the nation and the law.",
+                "D": "Ginsburg does not support providing maternity leave to women alone.",
+            },
+        }
+        corpus = (
+            ["Analysis of legal article"]
+            + ["China ART body line about unmarried women."] * 10
+            + ["Analysis of legal article"]
+            + [
+                "Equal protection and sex discrimination under national law.",
+                "FMLA self-care leave was not geared to women only.",
+            ] * 8
+        )
+        connections = {
+            "B": [(22, 5.0, "signal_similarity")],
+            "D": [(23, 5.0, "signal_similarity")],
+        }
+        fate_scores = {"B": 10.0, "D": 10.0}
+        field = selection_energy_field(
+            options, corpus,
+            fate_scores=fate_scores,
+            connections=connections,
+            line_responses={2: 10.0},
+        )
         self.assertEqual(field.get("adjudication_mode"), "multi_strong_set")
         self.assertTrue(field.get("set_folded"))
-        self.assertTrue(field.get("decisive"))
         self.assertIsNone(field.get("winner_label"))
-        self.assertTrue(field.get("winner_signal_id"))
-        self.assertEqual(set(field.get("winner_indexes") or []), {22, 23, 24})
+        self.assertEqual(set(field.get("winner_indexes") or []), {22, 23})
+        # Stable top set individual (label order when metrics tie): B before D.
+        self.assertEqual(field.get("judgment_flow_label"), "B")
+        self.assertEqual(set(field.get("judgment_flow_indexes") or []), {22})
 
     def test_folded_set_winner_path_releases_writer(self):
         from valhalla_server.multi_strength import integrate_official_answer
@@ -237,8 +277,8 @@ class OptionSignalConnectTests(unittest.TestCase):
         self.assertEqual(out.get("decision"), "answer")
         self.assertEqual(out.get("answer"), "D")
 
-    def test_llm_probe_strong_reference_blocks_writer_flip(self):
-        """LLM probe already judged → strong reference; Writer corpus flip loses."""
+    def test_llm_process_signals_do_not_lock_writer(self):
+        """LLM process scores are signals only — Writer/content is not overridden."""
         from valhalla_server.multi_strength import integrate_official_answer
 
         options = {
@@ -281,19 +321,20 @@ class OptionSignalConnectTests(unittest.TestCase):
             choice_signals={
                 "option_only": True,
                 "options": options,
-                "llm_strong_reference": "D",
+                "llm_strong_reference": None,
+                "llm_process_signals": True,
                 "llm_probe": {
                     "ok": True,
                     "leading": "D",
                     "option_scores": {"B": 0.2, "D": 0.9},
+                    "signal_only": True,
                 },
             },
             multi_strength=multi,
         )
         self.assertEqual(out.get("decision"), "answer")
-        self.assertEqual(out.get("fuzzy_refine"), "llm_judgment_strong_reference")
-        self.assertIn("maternity", (out.get("answer") or "").casefold())
-        self.assertNotEqual((out.get("answer") or "").strip(), "B")
+        self.assertNotEqual(out.get("fuzzy_refine"), "llm_judgment_strong_reference")
+        self.assertTrue((out.get("answer") or "").strip().upper().startswith("B"))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,10 @@
-"""One-click reproduction of Valhalla's consolidated status.
+"""Compatibility entry point for strict resumable local validation.
+
+New runs delegate to run_validation.py. Shared historical result collection
+is disabled and can never yield PASS. --resume requires identical hashes.
+The older helpers below remain for source history only.
+
+Historical behavior (retired): one-click reproduction of consolidated status.
 
 Brings up whatever is missing (llama decode head on 18080, gateway on
 8780, internal engine on 8787), runs the measured suites, parses the
@@ -151,46 +157,27 @@ def judge_suite(label, got, scored, fab, expect, tol=0):
 
 
 def collect(quick, steps):
-    verdicts = []
-    by_name = {s["name"]: s for s in steps}
-    if "smoke" in by_name:
-        ok = by_name["smoke"]["exit"] == 0 and "SMOKE PASS" in by_name["smoke"]["tail"]
-        verdicts.append({"suite": "wire smoke (QA/extend/restore)", "score": "-",
-                         "expected": "SMOKE PASS", "fabricated": 0,
-                         "verdict": "PASS" if ok else "FAIL"})
-    for s in by_name.values():
-        if s["name"].startswith("probe"):
-            verdicts.append({"suite": s["name"], "score": "-", "expected": "exit 0",
-                             "fabricated": 0, "verdict": "PASS" if s["exit"] == 0 else "FAIL"})
-    mm = load("multimodal_fixed.json").get("arms", {})
-    if mm:
-        g, n, f = tally(mm.get("valhalla", []))
-        # Baseline reset 2026-11-14: gateway product path switched to
-        # owner policy (Fate answers, transformer never decides);
-        # measured 6/9 (was 9/9 under the transformer-hybrid policy).
-        verdicts.append(judge_suite("multimodal (valhalla arm, Fate-native)", g, n, f, 6))
-    sizes = [806] if quick else [806, 3006, 10006]
-    for n in sizes:
-        d = load(f"extreme_targeted_lines{n}.json")
-        rows = (d.get("arms") or {}).get("hybrid", [])
-        if rows:
-            g, sc, f = tally(rows)
-            verdicts.append(judge_suite(f"extreme targeted {n} (hybrid)", g, sc, f, 12))
+    """Fail closed: legacy shared result files cannot establish a new run."""
+    expected = {"probe_fate_gateway", "probe_corpus_switch", "smoke", "extreme_targeted"}
     if not quick:
-        d = load("enhancement_ceiling_lines100006.json")
-        rows = (d.get("arms") or {}).get("hybrid", [])
-        if rows:
-            g, sc, f = tally(rows)
-            verdicts.append(judge_suite("enhancement ceiling 1.5M tok (hybrid)", g, sc, f, 17, tol=1))
-        d = load("boost_adapt_lines100006.json")
-        rows = (d.get("arms") or {}).get("boost_v2", [])
-        if rows:
-            g, sc, f = tally(rows)
-            verdicts.append(judge_suite("BOOST adapt v2 (spread+operator+discipline)", g, sc, f, 20, tol=1))
-    return verdicts
+        expected |= {"multimodal", "enhancement_ceiling", "boost_adapt"}
+    names = [s.get("name") for s in steps]
+    problems = []
+    if len(names) != len(set(names)):
+        problems.append("duplicate steps")
+    for name in sorted(expected):
+        matches = [s for s in steps if s.get("name") == name]
+        if not matches:
+            problems.append(f"missing step: {name}")
+        elif matches[0].get("exit") != 0:
+            problems.append(f"nonzero or missing exit: {name}")
+    problems.append("shared results_extreme artifacts have no current run identity; use run_validation.py")
+    return [{"suite": "legacy provenance validation", "score": None,
+             "expected": "current complete run identity", "fabricated": None,
+             "verdict": "FAIL", "errors": problems}]
 
 
-def main():
+def legacy_main():
     quick = "--quick" in sys.argv
     print("== Valhalla one-click reproduction ==", flush=True)
     notes = start_services()
@@ -241,5 +228,20 @@ def main():
     sys.exit(0 if all_pass else 1)
 
 
+def main():
+    """Compatibility entry point; all new work uses isolated resumable runs."""
+    import argparse
+    parser = argparse.ArgumentParser(description="Strict resumable validation; legacy shared-file grading retired")
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--run-dir")
+    parser.add_argument("--resume")
+    args = parser.parse_args()
+    from run_validation import main as run_main
+    cli = ["--resume", args.resume] if args.resume else ["--run-dir", args.run_dir or str(REPO / "tests/validation_runs" / datetime.now().strftime("run_%Y%m%d_%H%M%S"))]
+    if args.quick:
+        cli.append("--pilot")
+    return run_main(cli)
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

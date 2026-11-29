@@ -30,9 +30,13 @@ def trace(second="answer"):
 class StepCorrectionTests(unittest.TestCase):
     def setUp(self):
         model_binding.bind_local(model="mistral-24b-valhalla-q4", base_url="http://127.0.0.1:18082/v1")
-        probe = patch("valhalla_server.evidence.run_choice_probe", return_value={"ok": False})
-        probe.start()
-        self.addCleanup(probe.stop)
+        # v4: verify no longer calls run_choice_probe; LLM process is signal-only.
+        process = patch(
+            "valhalla_server.evidence.process_question_with_llm",
+            return_value={"ok": False},
+        )
+        process.start()
+        self.addCleanup(process.stop)
 
     def tearDown(self):
         model_binding.unbind()
@@ -113,8 +117,15 @@ class StepCorrectionTests(unittest.TestCase):
         document = {"title": "Procedure", "version": "v1", "effective_date": "",
                     "revision_id": "rev", "lines": CORPUS}
         result = {"decision": "abstain", "answer": "withheld", "citation": None}
+        thought = self.proposal("Report both facts.", None, [1, 0])["answer"]
+
+        def fake_process(_question, _corpus, _responses, **_kwargs):
+            return {"ok": True, "answer_draft": thought, "leading": None,
+                    "phase": "test_process"}
+
         with patch("valhalla_server.evidence.verify", return_value=trace("abstain")), \
-             patch("valhalla_server.evidence.local_answer", self.proposal):
+             patch("valhalla_server.evidence.local_answer", self.proposal), \
+             patch("valhalla_server.evidence.process_question_with_llm", side_effect=fake_process):
             released = _ask_fate_verified(result, None, {"engine": {}, "document": document}, CORPUS,
                                           {}, "Report both facts.", ("a", "b"), False, None,
                                           require_complete_verification=False)
@@ -131,8 +142,15 @@ class StepCorrectionTests(unittest.TestCase):
         document = {"title": "Procedure", "version": "v1", "effective_date": "",
                     "revision_id": "rev", "lines": CORPUS}
         result = {"decision": "abstain", "answer": "withheld", "citation": None}
+        thought = self.proposal("Report both facts.", None, [1, 0])["answer"]
+
+        def fake_process(_question, _corpus, _responses, **_kwargs):
+            return {"ok": True, "answer_draft": thought, "leading": None,
+                    "phase": "test_process"}
+
         with patch("valhalla_server.evidence.verify", return_value=trace("abstain")), \
-             patch("valhalla_server.evidence.local_answer", self.proposal):
+             patch("valhalla_server.evidence.local_answer", self.proposal), \
+             patch("valhalla_server.evidence.process_question_with_llm", side_effect=fake_process):
             released = _ask_fate_verified(result, None, {"engine": {}, "document": document}, CORPUS,
                                           {}, "Report both facts.", ("a", "b"), False, None)
         self.assertEqual(released["decision"], "answer")
@@ -140,8 +158,8 @@ class StepCorrectionTests(unittest.TestCase):
         self.assertTrue(released.get("citation") or released.get("citations"))
         self.assertIn("step_correction", released)
         actions = [step["action"] for step in released["step_correction"]["steps"]]
-        self.assertIn("model_thought", actions)
-        self.assertTrue(released.get("model_thought") or released["step_correction"]["steps"][1].get("answer"))
+        self.assertIn("llm_process_signal", actions)
+        self.assertTrue(released.get("model_thought") or released["step_correction"]["steps"][0].get("answer"))
         final = released["fate_coverage"]["fate_final"]
         self.assertEqual(final["authority"], "fate")
         self.assertEqual(final["decision"], "answer")
@@ -284,9 +302,15 @@ class StepCorrectionTests(unittest.TestCase):
         def fake_answer(_question, _primary, _evidence, **_kwargs):
             return {"decision": "complete", "answer": thought, "sources": verify_trace.get("sources") or []}
 
+        def fake_process(_question, _corpus, _responses, **_kwargs):
+            # v4: LLM process emits a signal; Writer/local_answer is not an emitter.
+            return {"ok": True, "answer_draft": thought, "leading": None,
+                    "phase": "test_process"}
+
         with patch("valhalla_server.evidence.verify", return_value=dict(verify_trace)), \
              patch("valhalla_server.evidence.organize_official_evidence", side_effect=fake_organize), \
-             patch("valhalla_server.evidence.local_answer", side_effect=fake_answer):
+             patch("valhalla_server.evidence.local_answer", side_effect=fake_answer), \
+             patch("valhalla_server.evidence.process_question_with_llm", side_effect=fake_process):
             return _ask_fate_verified(
                 result, None, {"engine": {}, "document": document}, corpus,
                 {}, question, (question,), False, None,
@@ -324,7 +348,7 @@ class StepCorrectionTests(unittest.TestCase):
         self.assertEqual(released["reason"], "fate_integrated_answer")
         self.assertIn("RT-723", released["answer"])
         actions = [step["action"] for step in released["step_correction"]["steps"]]
-        self.assertEqual(actions[:2], ["valhalla_correct", "model_thought"])
+        self.assertIn("llm_process_signal", actions)
 
     def test_fate_final_integrates_multi_strength_instead_of_dual_withhold(self):
         """Equal-date divergent records: multi-strength compares; no forward_signal_tie gate."""
@@ -396,7 +420,7 @@ class StepCorrectionTests(unittest.TestCase):
         self.assertEqual(final["authority"], "fate")
         self.assertEqual(final["channels"]["high_similarity_sources"], [1])
         self.assertTrue(final["channels"]["model_thought"])
-        self.assertIn("CL-765", released["step_correction"]["steps"][1]["answer"])
+        self.assertIn("CL-765", released["model_thought"])
 
     def test_fate_final_integrates_unverified_thought_via_multi_strength(self):
         question = "Which recovery plan currently governs Aster Gate-87?"
@@ -420,7 +444,7 @@ class StepCorrectionTests(unittest.TestCase):
         self.assertEqual(final["authority"], "fate")
         self.assertEqual(final["decision"], "answer")
         self.assertTrue(final["channels"]["model_thought"])
-        self.assertEqual(released["step_correction"]["steps"][1]["answer"], "RC-832")
+        self.assertEqual(released["model_thought"], "RC-832")
 
     def test_divergent_dual_strength_indexes_match_finch_wren_ilex(self):
         finch_q = "Who is the current controller for Finch Ledger-13?"
@@ -464,10 +488,17 @@ class StepCorrectionTests(unittest.TestCase):
             timeline.append(tuple(include_indexes or ()))
             return dict(complete_result)
 
+        def fake_process(_question, _corpus, _responses, **_kwargs):
+            # v4: this is where the model thought enters — as a signal, not a Writer.
+            timeline.append("model_thought")
+            return {"ok": True, "answer_draft": thought, "leading": None,
+                    "phase": "test_process"}
+
         with patch("valhalla_server.evidence.verify", return_value=dict(verify_trace)), \
              patch("valhalla_server.evidence.organize_official_evidence", side_effect=fake_organize), \
              patch("valhalla_server.evidence.local_answer", side_effect=fake_answer), \
-             patch("valhalla_server.evidence.complete", side_effect=fake_complete):
+             patch("valhalla_server.evidence.complete", side_effect=fake_complete), \
+             patch("valhalla_server.evidence.process_question_with_llm", side_effect=fake_process):
             released = _ask_fate_verified(
                 result, None, {"engine": {}, "document": document}, corpus,
                 {}, question, (question,), False, None,
@@ -527,7 +558,7 @@ class StepCorrectionTests(unittest.TestCase):
         self.assertIn("RC-832", released["answer"])
         final = released["fate_coverage"]["fate_final"]
         self.assertTrue(final["channels"]["model_thought"])
-        self.assertEqual(released["step_correction"]["steps"][1]["answer"], "RC-832")
+        self.assertEqual(released["model_thought"], "RC-832")
 
     def test_resolved_supersession_and_single_exact_do_not_trigger_reinforcement(self):
         wren_q = "Which retention policy is current for Wren Schema-51?"

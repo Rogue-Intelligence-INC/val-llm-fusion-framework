@@ -50,10 +50,15 @@ def main() -> int:
     from valhalla_server.choice_signals import infer_choice_options, leading_option_from_text
     from valhalla_server.pool_nomination import module_as_integrated_energy_field
 
+    # Prefer env/profile (VALHALLA_MODEL_PROFILE=smoke for the 0.5B speed path).
     if model_binding.resolve() is None:
-        model_binding.bind_local(model="mistral-24b-valhalla-q4", base_url="http://127.0.0.1:18082/v1")
+        profile = os.environ.get("VALHALLA_MODEL_PROFILE", "").strip()
+        if profile:
+            model_binding.bind_profile(profile)
+        else:
+            model_binding.bind_local(model="mistral-24b-valhalla-q4", base_url="http://127.0.0.1:18082/v1")
     if not model_binding.health():
-        raise RuntimeError("bound model unavailable")
+        raise RuntimeError(f"bound model unavailable: {model_binding.status()}")
 
     item = load_item(item_id)
     question = (
@@ -87,8 +92,12 @@ def main() -> int:
     seconds = round(time.perf_counter() - t0, 3)
     answer = result.get("answer") or ""
     options = infer_choice_options(question, doc["lines"])
-    answer_label = leading_option_from_text(answer, options)
-    thought_label = leading_option_from_text(result.get("model_thought") or "", options)
+    # Score the option id before why-explain appendices (which can mention other letters).
+    answer_core = answer.split("\n\nWhy this option", 1)[0].split("\n\nWhy this answer", 1)[0]
+    thought_core = (result.get("model_thought") or "").split("\n\nWhy this option", 1)[0]
+    fin_label = ((result.get("selection_finalize") or {}).get("label") if isinstance(result.get("selection_finalize"), dict) else None)
+    answer_label = fin_label or leading_option_from_text(answer_core, options)
+    thought_label = leading_option_from_text(thought_core, options)
     wp = (result.get("fate_coverage") or {}).get("write_pool_priority") or {}
     row = {
         "id": item["id"],

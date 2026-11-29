@@ -168,14 +168,21 @@ def compare_multi_strength(question, corpus, *, line_signals=None, responses=Non
             or selection_winners
             or ([winner] if type(winner) is int else [])
         )
+        judgment_flow_indexes = [
+            index for index in (energy_field.get("judgment_flow_indexes") or [])
+            if type(index) is int
+        ] or list(winner_indexes)
+        judgment_flow_label = energy_field.get("judgment_flow_label") or energy_field.get("winner_label")
         field_adjudication = {
             "kind": "selection_option_field",
             "option_only": True,
             "winner": winner,
-            "winner_label": energy_field.get("winner_label"),
+            "winner_label": judgment_flow_label if energy_field.get("set_folded") else energy_field.get("winner_label"),
             "winner_group_id": energy_field.get("winner_group_id"),
             "winner_signal_id": energy_field.get("winner_signal_id") or energy_field.get("winner_group_id"),
             "winner_indexes": winner_indexes,
+            "judgment_flow_indexes": judgment_flow_indexes,
+            "judgment_flow_label": judgment_flow_label,
             "ranked_indexes": list(energy_field.get("ranked_indexes") or []),
             "energy": energy_field.get("energy"),
             "n_groups": energy_field.get("n_groups"),
@@ -314,16 +321,12 @@ def integrate_official_answer(question, corpus, verification, completion, releas
 
     Front stages (verify, organize, thought, 补齐) prepare material.
     ``require_complete_verification`` is weighed with supplements — not a second
-    emitter. boost/fuzzy are output reference routes; option field is the
-    selection path; bound LLM probe judgment is strong reference once done.
+    emitter. Fate boost + LLM process + Writer rating are complementary metrics
+    in one signal system; option field rates the path and does not lock emit.
     """
     from valhalla_server.hybrid import ABSTAIN_TEXT
     from valhalla_server.fuzzy_signals import _compatible_label
-    from valhalla_server.choice_signals import (
-        answer_text_for_option_label,
-        leading_option_from_text,
-        llm_judgment_strong_reference,
-    )
+    from valhalla_server.choice_signals import supplement_selection_option_answer
 
     thought = _thought_text(release)
     release = release or {}
@@ -397,41 +400,25 @@ def integrate_official_answer(question, corpus, verification, completion, releas
             "fuzzy_refine": "similar_groups_withhold",
         }
 
-    # 有胜者（含集合折成的一个信号）→ 放行；无胜者路径才据答.
-    # LLM probe judgment done → 强参考（Writer 不得凭写池正文翻盘字母）.
-    # Never invent / lock the official answer from structure winner_label alone.
+    # Path available → rate with Writer/content; field label is fallback only.
     if selection_field and not similar_groups:
         if winner_fate.get("status") == "answered" and (release.get("answer") or "").strip():
             candidate = (release.get("answer") or "").strip()
-            refined = refined or "selection_option_winner_path"
+            refined = refined or "selection_option_path_rated"
         elif (release.get("answer") or thought or "").strip():
             candidate = (release.get("answer") or thought or "").strip()
-            refined = refined or "selection_path_writer_thought"
-        # Strip a bare path letter that was never Writer content.
-        if (
-            winner_label
-            and candidate
-            and candidate.strip() == str(winner_label).strip()
-            and winner_fate.get("path_hint_used")
-        ):
-            candidate = (thought or "").strip()
-            refined = "selection_rejected_label_lock"
+            refined = refined or "selection_path_writer_rating"
         signals = choice_signals if isinstance(choice_signals, dict) else {}
         options = signals.get("options") if isinstance(signals.get("options"), dict) else {}
-        llm_ref = signals.get("llm_strong_reference") or llm_judgment_strong_reference(
-            llm_probe=signals.get("llm_probe"),
-            option_pack=signals.get("option_signals"),
+        candidate, option_reason = supplement_selection_option_answer(
+            answer=candidate,
+            thought=thought,
             options=options,
+            winner_label=winner_label,
+            llm_ref=None,
         )
-        if llm_ref:
-            cand_label = leading_option_from_text(candidate or "", options) if options else None
-            if not cand_label and candidate and candidate.strip() == str(llm_ref).strip():
-                cand_label = str(llm_ref).strip()
-            if cand_label != str(llm_ref).strip():
-                candidate = answer_text_for_option_label(
-                    llm_ref, options, fallback=(thought or candidate or llm_ref),
-                )
-                refined = "llm_judgment_strong_reference"
+        if option_reason:
+            refined = option_reason
 
     # Membership by standard signal id / source indexes — not word matching.
     release_sources = _as_int_list(release.get("sources"))

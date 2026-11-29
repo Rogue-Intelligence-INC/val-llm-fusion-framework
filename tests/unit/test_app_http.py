@@ -1,4 +1,4 @@
-"""End-to-end HTTP tests of the gateway with a mocked engine (no GPU)."""
+"""End-to-end HTTP tests of the official gateway (no GPU, no vault engine)."""
 import json
 import tempfile
 import threading
@@ -9,12 +9,36 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from tests.unit._helpers import FakeEngine
-from valhalla_server import app, internal, pipeline
+from valhalla_server import app, bound_fate, internal, model_binding, pipeline
 from valhalla_server.sessions import SessionKey, SessionStore
 from valhalla_server.tenancy import Gate, KeyStore, RateLimiter
 
-MODEL = "unified-core-v1"
+# Incoming "model" on evidence is a workspace label, not a vault model id.
+MODEL = "workspace"
+BOUND_MODEL = "mistral-24b-valhalla-q4"
+BOUND_URL = "http://127.0.0.1:18082/v1"
+
+
+def _incubate(lines):
+    return {"corpus": list(lines), "probe_backend": "bound_model"}
+
+
+def _infer_question(session, question):
+    row = {
+        "fog_decision": {"decision": "withhold", "reason": "bound_model_no_scores"},
+        "fate_grasp": {
+            "candidate_indices": [],
+            "candidate_scores": [],
+            "alg_delta_rel": 0.01,
+            "alg_delta_rel_source": "official_bound_model_margin_floor",
+            "probe_backend": "bound_model",
+        },
+        "retrieval_corpus_idx": None,
+        "probe_backend": "bound_model",
+        "model_binding": model_binding.status(optional=True),
+    }
+    returned = {"corpus": list(session.get("corpus") or []), "probe_backend": "bound_model"}
+    return row, returned
 
 
 class GatewayTests(unittest.TestCase):
@@ -27,15 +51,23 @@ class GatewayTests(unittest.TestCase):
         internal.configure_store(self.store)
         self.gate = Gate(self.keys, legacy_key="", limiter=RateLimiter(6000, 1000))
         app.configure_gate(self.gate)
-        self.engine = FakeEngine()
+        model_binding.unbind()
+        model_binding.bind_local(model=BOUND_MODEL, base_url=BOUND_URL)
         folder = root / "model"
         folder.mkdir()
+        self.materialize = mock.Mock(side_effect=lambda m: folder)
+        self.start = mock.Mock(return_value=True)
+        self.infer = mock.Mock(side_effect=AssertionError("internal.infer must not be called"))
         self.patches = [
             mock.patch.object(pipeline, "model_row", lambda m: {"id": m, "endpoint": f"/v1/models/{m}"}
                               if m == MODEL else (_ for _ in ()).throw(KeyError(m))),
-            mock.patch.object(app, "_materialize", lambda m: folder),
-            mock.patch.object(internal, "start", lambda d: True),
-            mock.patch.object(internal, "infer", self.engine),
+            mock.patch.object(app, "_materialize", self.materialize),
+            mock.patch.object(internal, "start", self.start),
+            mock.patch.object(internal, "infer", self.infer),
+            mock.patch.object(bound_fate, "incubate", side_effect=_incubate),
+            mock.patch.object(bound_fate, "infer_question", side_effect=_infer_question),
+            # v4: no Writer emitter; LLM process is a signal step only.
+            mock.patch("valhalla_server.evidence.process_question_with_llm", return_value={"ok": False}),
         ]
         for p in self.patches:
             p.start()
@@ -48,6 +80,7 @@ class GatewayTests(unittest.TestCase):
         self.httpd.server_close()
         for p in self.patches:
             p.stop()
+        model_binding.unbind()
         internal.configure_store(None)
         app.configure_gate(None)
         self.store.close()
@@ -69,136 +102,196 @@ class GatewayTests(unittest.TestCase):
             raw = err.read()
             return err.code, (json.loads(raw) if raw.startswith(b"{") else {}), dict(err.headers)
 
-    def chat(self, key, messages, **extra):
+    def models(self, key=None, **extra):
         headers = extra.pop("_headers", None)
-        return self.call("POST", "/v1/chat/completions", {"model": MODEL, "messages": messages, **extra},
+        return self.call("GET", "/v1/models", key=key, headers=headers)
+
+    def ping(self, key=None, **extra):
+        # Authenticated official POST that still returns 200 and is charged.
+        headers = extra.pop("_headers", None)
+        return self.call("POST", "/v1/evidence/session", {"session_id": "default"},
                          key=key, headers=headers)
 
-    def test_open_mode_keeps_old_behaviour(self):
+    def evidence_activate(self, key, text, session_id="default", **extra):
+        headers = extra.pop("_headers", None)
+        body = {"session_id": session_id, "title": "Doc", "version": "v1", "text": text}
+        body.update(extra)
+        return self.call("POST", "/v1/evidence/activate", body, key=key, headers=headers)
+
+    def test_open_mode_chat_and_infer_refuse_without_engine(self):
         status, body, _ = self.call("POST", "/v1/chat/completions",
                                     {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]})
-        self.assertEqual(status, 200)
-        self.assertEqual(body["object"], "chat.completion")
-        self.assertIn("usage", body)
-        self.assertEqual(body["valhalla"]["tenant"], "default")
-        self.assertEqual(body["valhalla"]["session_id"], "default")
-        self.assertIsNotNone(self.store.session(SessionKey("default", "default", MODEL)))
+        self.assertEqual(status, 409)
+        self.assertIn("bound model", body["error"].lower())
+        status, body, _ = self.call("POST", "/v1/infer", {"questions": []})
+        self.assertEqual(status, 409)
+        self.materialize.assert_not_called()
+        self.start.assert_not_called()
+        self.infer.assert_not_called()
 
-    def test_two_tenants_never_share_a_session(self):
+    def test_evidence_revision_is_atomic_and_tenant_scoped(self):
+        key = self.keys.add_key("reviewer")
+        other_key = self.keys.add_key("other")
+        source = {"session_id": "docs", "model": MODEL, "title": "Release note",
+                  "version": "v1", "text": "The approved firmware version is FW-101."}
+        status, activated, _ = self.call("POST", "/v1/evidence/activate", source, key)
+        self.assertEqual(status, 200, activated)
+        self.materialize.assert_not_called()
+        self.start.assert_not_called()
+        with mock.patch.object(bound_fate, "incubate", return_value={"corpus": ["other text"]}):
+            status, _, _ = self.call("POST", "/v1/evidence/activate", dict(source, version="v2"), key)
+        self.assertEqual(status, 503)
+        body = {"session_id": "docs", "model": MODEL, "question": "Which firmware is approved?"}
+        status, current, _ = self.call("POST", "/v1/evidence/session", body, key)
+        self.assertEqual(status, 200)
+        self.assertEqual(current["document"], activated["document"])
+        status, other, _ = self.call("POST", "/v1/evidence/ask", body, other_key)
+        self.assertEqual(status, 200)
+        self.assertEqual(other["reason"], "no_document")
+        self.assertIsNone(other["citation"])
+        self.assertIsNone(other["document"])
+
+    def test_evidence_withholds_unmatched_answer_instead_of_attaching_a_citation(self):
+        source = {"session_id": "docs", "title": "Release note", "version": "v1",
+                  "text": "The approved firmware version is FW-101."}
+        status, _, _ = self.call("POST", "/v1/evidence/activate", source)
+        self.assertEqual(status, 200)
+        with mock.patch("valhalla_server.fate_coverage._joint_includes_for_verify", return_value=(None, {}, None)), \
+             mock.patch("valhalla_server.evidence.local_answer") as writer:
+            status, refused, _ = self.call("POST", "/v1/evidence/ask", {
+                "session_id": "docs", "question": "Which firmware is approved?"})
+        writer.assert_not_called()
+        self.assertEqual(status, 200, refused)
+        self.assertEqual(refused["decision"], "abstain")
+        self.assertIn(refused["reason"], {
+            "no_fate_response", "one_or_more_facets_unverified", "no_authorized_evidence",
+            "fate_integrated_abstain",
+        })
+        self.assertEqual(refused["fate_coverage"]["facets"][0]["reason"], "no_fate_response")
+        self.assertIsNone(refused["citation"])
+        self.assertEqual((refused.get("model_binding") or {}).get("model"), BOUND_MODEL)
+        self.materialize.assert_not_called()
+        self.start.assert_not_called()
+        self.infer.assert_not_called()
+
+    def test_internal_field_and_chat_policies_are_refused_on_disabled_chat_route(self):
+        for extra in ({"answer_policy": "internal_field"}, {"answer_policy": "strict"},
+                      {"answer_policy": "field_grasp"}, {}):
+            s, b, _ = self.call("POST", "/v1/chat/completions",
+                                {"model": MODEL, "messages": [{"role": "user", "content": "question"}], **extra})
+            self.assertEqual(s, 409, b)
+        # Invalid policy never reached the old engine either; the route is now closed first.
+        self.materialize.assert_not_called()
+        self.start.assert_not_called()
+        self.infer.assert_not_called()
+
+    def test_media_routes_refuse_without_starting_engine(self):
+        s, b, _ = self.call("POST", "/v1/media/ask", {"model": MODEL, "question": "q",
+                                                      "answer_policy": "internal_field"})
+        self.assertEqual(s, 409, b)
+        s, b, _ = self.call("POST", "/v1/media/ingest", {"model": MODEL, "items": [{"text": "caption"}]})
+        self.assertEqual(s, 409, b)
+        self.materialize.assert_not_called()
+        self.start.assert_not_called()
+        self.infer.assert_not_called()
+
+    def test_two_tenants_never_share_an_evidence_session(self):
         ka = self.keys.add_key("alpha")
         kb = self.keys.add_key("beta")
-        hist_a = [{"role": "user", "content": "alpha fact: vault code is 1234"},
-                  {"role": "user", "content": "what is the code?"}]
-        s, body, _ = self.chat(ka, hist_a)
+        s, body, _ = self.evidence_activate(ka, "alpha fact: vault code is 1234")
         self.assertEqual(s, 200, body)
-        self.assertNotIn("session", self.engine.calls[-1])  # fresh session for alpha
-        # beta, same default session id, different history -> must not get alpha's session
-        s, body, _ = self.chat(kb, [{"role": "user", "content": "what is the code?"}])
+        s, body, _ = self.evidence_activate(kb, "beta fact: vault code is 9999")
         self.assertEqual(s, 200, body)
-        self.assertNotIn("session", self.engine.calls[-1])
-        self.assertEqual(body["valhalla"]["tenant"], "beta")
-        # alpha's second turn reuses alpha's session and only sends the delta
-        hist_a2 = hist_a + [{"role": "assistant", "content": "x"}, {"role": "user", "content": "again?"}]
-        s, body, _ = self.chat(ka, hist_a2)
-        self.assertEqual(s, 200, body)
-        last = self.engine.calls[-1]
-        self.assertIn("session", last)
-        self.assertIn("alpha fact: vault code is 1234", last["session"]["corpus"])
-        self.assertEqual(last["context"], ["what is the code?", "x"])
-        beta = self.store.session(SessionKey("beta", "default", MODEL))
-        self.assertNotIn("alpha fact: vault code is 1234", json.dumps(beta))
-        # sessions listing is tenant-scoped
+        alpha = self.store.session(SessionKey("alpha", "default", "evidence/" + MODEL))
+        beta = self.store.session(SessionKey("beta", "default", "evidence/" + MODEL))
+        self.assertIsNotNone(alpha)
+        self.assertIsNotNone(beta)
+        self.assertIn("1234", json.dumps(alpha))
+        self.assertNotIn("1234", json.dumps(beta))
         s, body, _ = self.call("GET", "/v1/sessions", key=kb)
         self.assertEqual([r["session_id"] for r in body["data"]], ["default"])
         self.assertEqual(body["tenant"], "beta")
+        self.materialize.assert_not_called()
+        self.start.assert_not_called()
 
     def test_session_id_header_and_body(self):
         ka = self.keys.add_key("alpha")
-        msgs = [{"role": "user", "content": "ctx"}, {"role": "user", "content": "q"}]
-        self.assertEqual(self.chat(ka, msgs, _headers={"X-Session-Id": "s1"})[0], 200)
-        self.assertEqual(self.chat(ka, msgs, session_id="s2")[0], 200)
-        self.assertIsNotNone(self.store.session(SessionKey("alpha", "s1", MODEL)))
-        self.assertIsNotNone(self.store.session(SessionKey("alpha", "s2", MODEL)))
-        self.assertIsNone(self.store.session(SessionKey("alpha", "default", MODEL)))
-        s, body, _ = self.chat(ka, msgs, session_id="../evil")
+        self.assertEqual(self.evidence_activate(ka, "ctx", session_id="s1")[0], 200)
+        self.assertEqual(self.evidence_activate(ka, "ctx", session_id="s2")[0], 200)
+        ev = "evidence/" + MODEL
+        self.assertIsNotNone(self.store.session(SessionKey("alpha", "s1", ev)))
+        self.assertIsNotNone(self.store.session(SessionKey("alpha", "s2", ev)))
+        self.assertIsNone(self.store.session(SessionKey("alpha", "default", ev)))
+        s, body, _ = self.call("POST", "/v1/evidence/activate",
+                               {"session_id": "../evil", "title": "Doc", "version": "v1", "text": "x"}, key=ka)
         self.assertEqual(s, 400)
         s, body, _ = self.call("POST", "/v1/sessions/delete", {"session_id": "s1"}, key=ka)
         self.assertEqual((s, body["deleted"]), (200, 1))
-        self.assertIsNone(self.store.session(SessionKey("alpha", "s1", MODEL)))
+        self.assertIsNone(self.store.session(SessionKey("alpha", "s1", ev)))
 
     def test_sessions_survive_restart(self):
         ka = self.keys.add_key("alpha")
-        hist = [{"role": "user", "content": "persist me"}, {"role": "user", "content": "q"}]
-        self.assertEqual(self.chat(ka, hist)[0], 200)
-        # simulate a restart: new store object on the same sqlite file
+        self.assertEqual(self.evidence_activate(ka, "persist me")[0], 200)
         self.store.close()
         self.store = SessionStore(self.session_db)
         internal.configure_store(self.store)
-        hist2 = hist + [{"role": "assistant", "content": "a"}, {"role": "user", "content": "q2"}]
-        self.assertEqual(self.chat(ka, hist2)[0], 200)
-        last = self.engine.calls[-1]
-        self.assertIn("session", last)
-        self.assertIn("persist me", last["session"]["corpus"])
+        ev = "evidence/" + MODEL
+        restored = self.store.session(SessionKey("alpha", "default", ev))
+        self.assertIsNotNone(restored)
+        self.assertIn("persist me", json.dumps(restored))
+        s, body, _ = self.call("POST", "/v1/evidence/session", {"session_id": "default"}, key=ka)
+        self.assertEqual(s, 200, body)
+        self.assertIsNotNone(body.get("document"))
 
     def test_auth_401_403_and_usage(self):
         ka = self.keys.add_key("alpha")
-        msgs = [{"role": "user", "content": "hello world"}]
-        self.assertEqual(self.chat(None, msgs)[0], 401)
-        self.assertEqual(self.chat("vls_wrong", msgs)[0], 401)
+        msgs = {"model": MODEL, "messages": [{"role": "user", "content": "hello world"}]}
+        self.assertEqual(self.call("POST", "/v1/chat/completions", msgs)[0], 401)
+        self.assertEqual(self.call("POST", "/v1/chat/completions", msgs, key="vls_wrong")[0], 401)
         self.assertEqual(self.call("GET", "/v1/models")[0], 401)
         self.assertEqual(self.call("GET", "/health")[0], 200)
-        # tenants cannot reach operator endpoints (raw engine / builds)
         self.assertEqual(self.call("POST", "/v1/infer", {"questions": []}, key=ka)[0], 403)
         self.assertEqual(self.call("POST", "/v1/pipeline", {}, key=ka)[0], 403)
         self.assertEqual(self.call("GET", "/v1/runtime", key=ka)[0], 403)
-        s, body, _ = self.chat(ka, msgs)
+        s, body, _ = self.ping(ka)
         self.assertEqual(s, 200)
         s, usage, _ = self.call("GET", "/v1/usage", key=ka)
         self.assertEqual(s, 200)
         self.assertEqual(usage["usage"]["requests"], 1)
-        self.assertEqual(usage["usage"]["tokens"], body["usage"]["total_tokens"])
+        # Chat no longer records engine tokens; official usage is request-counted.
+        self.assertGreaterEqual(usage["usage"]["tokens"], 0)
+        self.materialize.assert_not_called()
+        self.start.assert_not_called()
 
     def test_quota_429(self):
         ka = self.keys.add_key("alpha", quota_requests=2)
-        msgs = [{"role": "user", "content": "hi"}]
-        self.assertEqual(self.chat(ka, msgs)[0], 200)
-        self.assertEqual(self.chat(ka, msgs)[0], 200)
-        s, body, _ = self.chat(ka, msgs)
+        self.assertEqual(self.ping(ka)[0], 200)
+        self.assertEqual(self.ping(ka)[0], 200)
+        s, body, _ = self.ping(ka)
         self.assertEqual(s, 429)
         self.assertIn("requests", body["error"])
 
     def test_rate_limit_429_with_retry_after(self):
         ka = self.keys.add_key("alpha", rate_per_min=1, burst=1)
-        msgs = [{"role": "user", "content": "hi"}]
-        self.assertEqual(self.chat(ka, msgs)[0], 200)
-        s, body, headers = self.chat(ka, msgs)
+        self.assertEqual(self.ping(ka)[0], 200)
+        s, body, headers = self.ping(ka)
         self.assertEqual(s, 429)
         self.assertGreaterEqual(int(headers.get("Retry-After", "0")), 1)
 
     def test_legacy_key_is_admin_default_tenant(self):
         self.gate.legacy_key = "op-secret"
-        self.assertEqual(self.chat(None, [{"role": "user", "content": "x"}])[0], 401)
-        s, body, _ = self.chat("op-secret", [{"role": "user", "content": "x"}])
+        self.assertEqual(self.models()[0], 401)
+        s, body, _ = self.call("GET", "/v1/sessions", key="op-secret")
         self.assertEqual(s, 200)
-        self.assertEqual(body["valhalla"]["tenant"], "default")
+        self.assertEqual(body["tenant"], "default")
         self.assertNotEqual(self.call("GET", "/v1/runtime", key="op-secret")[0], 403)
 
-    def test_media_ingest_is_tenant_scoped(self):
-        ka = self.keys.add_key("alpha")
-        kb = self.keys.add_key("beta")
-        s, body, _ = self.call("POST", "/v1/media/ingest",
-                               {"model": MODEL, "items": [{"text": "alpha caption"}]}, key=ka)
-        self.assertEqual(s, 200, body)
-        self.assertEqual(len(self.store.media(SessionKey("alpha", "default", MODEL))), 1)
-        self.assertEqual(self.store.media(SessionKey("beta", "default", MODEL)), [])
-        s, body, _ = self.call("POST", "/v1/media/ask", {"model": MODEL, "question": "what?"}, key=kb)
-        self.assertEqual(s, 200, body)
-        self.assertNotIn("session", self.engine.calls[-1])
-
-    def test_unknown_model_404(self):
-        s, _, _ = self.call("POST", "/v1/chat/completions",
-                            {"model": "nope", "messages": [{"role": "user", "content": "x"}]})
-        self.assertEqual(s, 404)
+    def test_disabled_chat_is_409_even_for_unknown_model(self):
+        s, body, _ = self.call("POST", "/v1/chat/completions",
+                               {"model": "nope", "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual(s, 409, body)
+        self.materialize.assert_not_called()
+        self.start.assert_not_called()
 
 
 if __name__ == "__main__":

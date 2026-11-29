@@ -14,15 +14,16 @@ from valhalla_server.evidence_completion import (
 )
 from valhalla_server.fate_combination import isolated_source_signal
 from valhalla_server.choice_signals import (
-    answer_text_for_option_label,
     collect_official_signals,
+    finalize_selection_answer_emit,
     infer_choice_options,
     joint_signal_strengthen_enabled,
-    leading_option_from_text,
-    llm_judgment_strong_reference,
-    looks_like_selection_question,
-    run_choice_probe,
+    process_question_with_llm,
+    resolve_judgment_flow,
+    sanitize_llm_signal_text,
+    supplement_selection_option_answer,
 )
+from valhalla_server.fate_answer_set import SET_DISCRETE, detect_fate_answer_set
 from valhalla_server.fuzzy_signals import analyze_fuzzy_signals
 from valhalla_server.fate_coverage import (
     POLICY as VERIFIED_POLICY, decide_official_output,
@@ -337,16 +338,10 @@ def _merge_reinforcement_sources(organized, corpus, completion):
 
 def apply_winner_fate_answer(question, corpus, release, multi_strength, organized=None,
                             fuzzy_analysis=None, choice_signals=None):
-    """Select the winner-signal write path; the bound Writer LLM answers.
+    """Lock the set-individual path; emit from Fate + LLM process signals (no Writer).
 
-    This is a selection path, not a solo Valhalla answerer. Probe scores +
-    field adjudication choose ``sig_group_`` / winner indexes; losing field
-    members stay out of the pool. Structural readout (numbered / VAR) may
-    supply set-style answers. Selection ``winner_label`` is path identity
-    only — never copied into the official answer (no label lock).
-    Bound LLM probe judgment is strong reference once done: Writer may write
-    on the path but must not flip the letter against that judgment.
-    Fuzzy / similar-group cases skip this rewrite.
+    Flow lock keeps one stream (add evidence inside; no Ginsburg→China swap).
+    Discrete sets prefer LLM/content rating; field label is fallback only.
     """
     del fuzzy_analysis  # reserved: similar-group skip uses adjudication only
     release = dict(release or {})
@@ -376,9 +371,35 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
     if selection_field and n_groups < 2:
         return release, False
 
-    # Path selection metadata (not an answer).
-    # Only structural readouts (numbered / assign chains) may supply answer text.
-    # Selection option labels are path identity — never the official answer.
+    # Prior flow from earlier thought sources — judgment may not swap streams.
+    prior_thought = (release.get("model_thought") or "").strip()
+    prior_sources: list[int] = []
+    for index in (release.get("sources") or []):
+        if type(index) is int and 0 <= index < len(corpus or []):
+            prior_sources.append(index)
+    for step in release.get("steps") or []:
+        if not isinstance(step, dict) or step.get("action") != "model_thought":
+            continue
+        for index in step.get("sources") or []:
+            if type(index) is int and 0 <= index < len(corpus or []) and index not in prior_sources:
+                prior_sources.append(index)
+    flow = resolve_judgment_flow(
+        energy_field=energy_field,
+        prior_sources=prior_sources or None,
+        corpus_size=len(corpus or []),
+    )
+    if selection_field:
+        flow_indexes = [
+            index for index in (flow.get("indexes") or adj.get("judgment_flow_indexes") or [])
+            if type(index) is int and 0 <= index < len(corpus or [])
+        ] or list(winner_indexes)
+        flow_label = flow.get("label") or adj.get("judgment_flow_label") or winner_label
+    else:
+        flow_indexes = list(winner_indexes)
+        flow_label = winner_label
+    flow_set = set(flow_indexes)
+
+    # Structural readouts (numbered / assign) may supply set-style answers.
     _STRUCTURAL_ANSWER_READOUTS = frozenset({
         "numbered_frequency_readout",
         "assign_chain_readout",
@@ -392,9 +413,6 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
         and raw_hint
     ):
         path_hint = raw_hint
-    # Hard ban: never emit a bare winner_label / option letter as the answer.
-    if winner_label and path_hint == str(winner_label).strip():
-        path_hint = ""
     if selection_field:
         path_hint = ""
     release = {
@@ -404,7 +422,10 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
             "kind": "winner_signal_selection",
             "signal_id": winner_signal_id,
             "winner_indexes": list(winner_indexes),
-            "winner_label": winner_label,
+            "judgment_flow_indexes": list(flow_indexes),
+            "judgment_flow_label": flow_label,
+            "flow_lock": flow.get("reason"),
+            "winner_label": flow_label if selection_field else winner_label,
             "readout_hint": path_hint or None,
             "readout_method": (
                 readout.get("method")
@@ -412,7 +433,7 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
                 else (readout.get("method") if selection_field else None)
             ),
             "answers": False,
-            "label_is_path_only": bool(selection_field or winner_label),
+            "selection_option_answers": bool(selection_field),
         },
     }
 
@@ -421,7 +442,7 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
         return {
             **release,
             "winner_signal_id": winner_signal_id,
-            "sources": list(winner_indexes) or list(release.get("sources") or []),
+            "sources": list(flow_indexes) or list(winner_indexes) or list(release.get("sources") or []),
             "winner_fate_answer": {
                 "status": status,
                 "signal_id": winner_signal_id,
@@ -431,99 +452,86 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
             },
         }, False
 
-    # Write pool = selected path only. Writer (bound LLM) produces the answer.
-    # Structural path_hint (numbered/assign) may correct form; option labels never answer.
+    # Write pool = locked set-individual flow only (may add in-flow organized lines).
     raw_pool = [{
         "id": index,
         "text": corpus[index],
         "score": 1.0,
         "method": "winner_signal",
         "signal_id": winner_signal_id,
-    } for index in winner_indexes]
-    if not adj.get("anti_contamination"):
-        for item in organized or []:
-            if isinstance(item, dict) and type(item.get("id")) is int:
-                raw_pool.append(item)
+    } for index in flow_indexes]
+    for item in organized or []:
+        if not isinstance(item, dict) or type(item.get("id")) is not int:
+            continue
+        index = item["id"]
+        if index in flow_set or (not selection_field and not adj.get("anti_contamination")):
+            if selection_field and index not in flow_set:
+                continue  # never add off-flow evidence into a locked selection stream
+            raw_pool.append(item)
     pool = prioritize_write_pool(
         raw_pool,
-        winner_indexes=winner_indexes,
+        winner_indexes=flow_indexes,
         exclude_indexes=[
-            index for index in field_member_set if index not in set(winner_indexes)
-        ] if adj.get("anti_contamination") else None,
+            index for index in field_member_set if index not in flow_set
+        ] if (selection_field or adj.get("anti_contamination")) else None,
         winner_signal_id=winner_signal_id,
     )
-    if not pool and not winner_indexes:
-        # Option label path with no corpus members: selection only; Writer/Fate later.
-        return _path_only("path_selected", winner_label=winner_label)
+    if not pool and not flow_indexes:
+        return _path_only("path_selected", winner_label=flow_label)
 
-    primary = {
-        "sources": list(winner_indexes),
-        "answer": "",
-    }
-    writer_answer = ""
-    writer_status = "ok"
-    try:
-        proposal = local_answer(question, primary, pool, preserve_order=True)
-    except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
-        proposal = None
-        writer_status = "unavailable"
-        release = {**release, "winner_path": {**(release.get("winner_path") or {}), "writer_error": type(exc).__name__}}
-    if isinstance(proposal, dict) and proposal.get("decision") == "complete":
-        writer_answer = (proposal.get("answer") or "").strip()
-    elif writer_status == "ok":
-        writer_status = "abstained" if isinstance(proposal, dict) else "empty"
+    signals = choice_signals if isinstance(choice_signals, dict) else {}
+    llm_probe = signals.get("llm_probe") if isinstance(signals.get("llm_probe"), dict) else {}
+    llm_draft = sanitize_llm_signal_text(llm_probe.get("answer_draft"))
+    llm_leading = llm_probe.get("leading")
+    if isinstance(llm_leading, str) and sanitize_llm_signal_text(llm_leading) == "":
+        llm_leading = None
+    prior_thought = sanitize_llm_signal_text(prior_thought)
+    # No Writer: real draft / thought only — schema placeholders never become answers.
+    process_answer = llm_draft or prior_thought
+    process_status = "llm_process" if llm_draft else ("prior_thought" if prior_thought else "empty")
+    # Flow lock: only in-flow organized / prior sources (LLM does not cite off-flow).
+    process_sources = [
+        index for index in list(prior_sources) + list(flow_indexes)
+        if type(index) is int and index in flow_set
+    ]
+    for item in pool:
+        if isinstance(item, dict) and type(item.get("id")) is int and item["id"] in flow_set:
+            if item["id"] not in process_sources:
+                process_sources.append(item["id"])
+    stream_swapped = False
 
-    # Structural readout may supply set-style answers (cwe/vt). Selection paths
-    # take Writer text, then LLM probe strong reference if Writer flipped.
-    # Never copy structure winner_label into the official answer.
     if selection_field:
-        answer = writer_answer
+        answer = process_answer
+        if llm_leading and not answer:
+            options = signals.get("options") if isinstance(signals.get("options"), dict) else None
+            if not options:
+                options = infer_choice_options(question, corpus)
+            from valhalla_server.choice_signals import answer_text_for_option_label
+            answer = answer_text_for_option_label(str(llm_leading).strip(), options, fallback=str(llm_leading))
     else:
-        answer = path_hint or writer_answer
-    llm_ref_used = False
+        answer = path_hint or process_answer
+    selection_supplement = None
     if selection_field:
-        signals = choice_signals if isinstance(choice_signals, dict) else {}
         options = signals.get("options") if isinstance(signals.get("options"), dict) else None
         if not options:
             options = infer_choice_options(question, corpus)
-        llm_ref = signals.get("llm_strong_reference") or llm_judgment_strong_reference(
-            llm_probe=signals.get("llm_probe"),
-            option_pack=signals.get("option_signals"),
+        answer, selection_supplement = supplement_selection_option_answer(
+            answer=answer,
+            thought=prior_thought or llm_draft or None,
             options=options,
+            winner_label=flow_label,
+            llm_ref=None,
         )
-        if llm_ref:
-            writer_label = leading_option_from_text(answer or "", options)
-            if writer_label != str(llm_ref).strip():
-                prior = (release.get("model_thought") or writer_answer or "").strip()
-                answer = answer_text_for_option_label(llm_ref, options, fallback=prior or llm_ref)
-                llm_ref_used = True
-    if winner_label and answer == str(winner_label).strip() and selection_field and not llm_ref_used:
-        # Writer echoed only the path letter with no body — keep as Writer output,
-        # but never treat it as a Valhalla label lock (path_hint_used stays false).
-        pass
+    answer = sanitize_llm_signal_text(answer)
     if not answer:
-        return _path_only(writer_status or "empty")
-    sources = []
-    if isinstance(proposal, dict):
-        sources = [
-            index for index in (proposal.get("sources") or winner_indexes)
-            if type(index) is int and index in set(winner_indexes)
-        ]
-    if not sources:
-        sources = list(winner_indexes)
-    ordered = list(sources)
-    if not adj.get("anti_contamination"):
-        for item in organized or []:
-            if not isinstance(item, dict):
-                continue
-            index = item.get("id")
-            if (type(index) is not int or index in ordered or index in field_member_set
-                    or not (0 <= index < len(corpus))):
-                continue
+        return _path_only(process_status or "empty")
+    ordered: list[int] = []
+    for index in list(prior_sources) + list(process_sources) + list(flow_indexes):
+        if type(index) is int and index in flow_set and index not in ordered:
             ordered.append(index)
-            if len(ordered) >= 12:
-                break
-    thought = writer_answer or (release.get("model_thought") or "") or answer
+    if not ordered:
+        ordered = list(flow_indexes) or list(winner_indexes)
+    thought = prior_thought or llm_draft or answer
     return {
         **release,
         "decision": "answer",
@@ -536,15 +544,21 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
             "signal_id": winner_signal_id,
             "sources": ordered,
             "method": (
-                "llm_judgment_strong_reference" if llm_ref_used
+                selection_supplement
+                if selection_supplement
                 else (
-                "valhalla_correct_on_winner_path" if path_hint and not selection_field
-                else "writer_on_winner_path"
+                    "valhalla_correct_on_winner_path" if path_hint and not selection_field
+                    else "llm_process_on_fate_path"
                 )
             ),
-            "writer_status": writer_status,
+            "writer_status": "cancelled",
+            "process_status": process_status,
             "path_hint_used": bool(path_hint) and not selection_field,
+            "selection_option_supplemented": bool(selection_supplement),
             "label_locked": False,
+            "flow_lock": flow.get("reason"),
+            "judgment_flow_label": flow_label,
+            "stream_swap_rejected": bool(stream_swapped),
         },
     }, True
 
@@ -604,19 +618,50 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         trace["api_feedback"] = feedback_trace
     trace["question"] = question
     responses = native_responses(saved.get("row") or {}, corpus)
-    # Thought-free choice signals before organize: selection members + field
-    # nomination must enter the first write pool (probe is not the sole gate).
+    # Fate passive answer-set → LLM process (all questions) → signalize. No looks_like / Writer.
     pre = trace.get("pre_verify_joint_signals") or {}
     early_llm_probe = (
         pre.get("llm_probe")
         if isinstance(pre.get("llm_probe"), dict)
         else (trace.get("pre_verify_llm_probe") if isinstance(trace.get("pre_verify_llm_probe"), dict) else None)
     )
+    options_early = infer_choice_options(question, corpus)
+    answer_set = detect_fate_answer_set(
+        question, corpus, responses=responses, options_seed=options_early,
+    )
+    trace["fate_answer_set"] = {
+        k: answer_set.get(k)
+        for k in (
+            "set_kind", "confidence", "complementarity", "n_peaks", "n_strong",
+            "n_sequence_groups", "member_indexes", "formula", "needs_llm_process",
+        )
+    }
+    early_probe_ok = isinstance(early_llm_probe, dict) and early_llm_probe.get("ok")
+    if answer_set.get("needs_llm_process") and not early_probe_ok:
+        try:
+            early_llm_probe = process_question_with_llm(
+                question,
+                corpus,
+                responses,
+                complete=model_binding.complete,
+                options=options_early,
+                answer_set=answer_set,
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            early_llm_probe = {"ok": False, "error": "answer_set_llm_process_unavailable"}
+        trace["pre_verify_llm_probe"] = early_llm_probe
+        if isinstance(pre, dict):
+            trace["pre_verify_joint_signals"] = {**pre, "llm_probe": early_llm_probe}
+    llm_thought = ""
+    if isinstance(early_llm_probe, dict) and early_llm_probe.get("ok"):
+        llm_thought = sanitize_llm_signal_text(early_llm_probe.get("answer_draft"))
+        if not llm_thought and early_llm_probe.get("leading"):
+            llm_thought = sanitize_llm_signal_text(early_llm_probe.get("leading"))
     early_choice = collect_official_signals(
         question=question,
         corpus=corpus,
         responses=responses,
-        thought=None,
+        thought=llm_thought or None,
         llm_probe=early_llm_probe if isinstance(early_llm_probe, dict) else None,
     )
     # Field adjudication before the write pool so winner-signal priority is baked in.
@@ -681,35 +726,48 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
             "is_choice": bool(early_choice.get("is_choice")),
             "option_only": bool(early_choice.get("option_only")),
             "n_option_groups": len(early_choice.get("option_groups") or []),
+            "fate_set_kind": answer_set.get("set_kind"),
+            "llm_process_ok": bool(
+                isinstance(early_llm_probe, dict) and early_llm_probe.get("ok")
+            ),
+            "llm_process_phase": (
+                early_llm_probe.get("phase")
+                if isinstance(early_llm_probe, dict)
+                else None
+            ),
         },
     }
 
-    def proposal(question_text, primary, evidence):
-        # Official writer sees Fate-organized multi-item evidence with winner
-        # signal priority already in pool order. Emission still gated by release.
-        prim = dict(primary or {})
-        authorized = authorized_source_indexes(trace, corpus)
-        if winner_indexes:
-            prim["sources"] = list(winner_indexes) + [
-                index for index in authorized if index not in set(winner_indexes)
-            ]
-        elif authorized:
-            prim["sources"] = authorized
-        pool = prioritize_write_pool(
-            list(organized or evidence or []),
-            winner_indexes=winner_indexes,
-            exclude_indexes=exclude_indexes,
-            winner_signal_id=winner_signal_id,
-        )
-        if not pool:
-            pool = list(evidence or [])
-        return local_answer(question_text, prim, pool, preserve_order=bool(winner_indexes))
-
-    release = release_corrected(
-        trace, corpus, proposal,
-        require_complete_verification=require_complete_verification,
-        organized=organized or None,
-    )
+    # Writer cancelled: release carries LLM process draft as model_thought signal only.
+    auth_sources = list(winner_indexes) or list(authorized_source_indexes(trace, corpus))
+    if not auth_sources and organized:
+        auth_sources = [
+            item.get("id") for item in organized
+            if isinstance(item, dict) and type(item.get("id")) is int
+        ]
+    release = {
+        "decision": "answer" if llm_thought else "abstain",
+        "answer": llm_thought,
+        "sources": auth_sources,
+        "steps": [{
+            "action": "llm_process_signal",
+            "answer": llm_thought,
+            "decision": "complete" if llm_thought else "abstain",
+            "sources": auth_sources,
+            "phase": "fate_set_llm_process",
+            "set_kind": answer_set.get("set_kind"),
+        }],
+        "reason": "llm_process_signal" if llm_thought else "llm_process_empty",
+        "model_thought": llm_thought,
+        "writer_cancelled": True,
+    }
+    if require_complete_verification and trace.get("decision") != "answer":
+        release = {
+            **release,
+            "decision": "abstain",
+            "answer": "",
+            "reason": trace.get("reason") or "one_or_more_facets_unverified",
+        }
     # Multi-strength 补齐 when two or more strong signals exist; Fate judges after.
     # Winner 反污染 already selected the path — do not re-open losing probe lines.
     reinforced = False
@@ -722,24 +780,31 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
     trace["evidence_completion"] = completion
     # Fate is the last authority: unify verify, joint supplement, thought,
     # high-similarity, dual-strength, and 补强, then decide what is emitted.
-    thought = release.get("model_thought") or next(
-        (step.get("answer") for step in release.get("steps") or [] if step.get("action") == "model_thought"),
-        "",
+    thought = release.get("model_thought") or llm_thought or ""
+    options = options_early if options_early.get("options") else infer_choice_options(question, corpus)
+    llm_probe = (
+        early_llm_probe
+        if isinstance(early_llm_probe, dict)
+        else (
+            trace.get("pre_verify_llm_probe")
+            or (trace.get("pre_verify_joint_signals") or {}).get("llm_probe")
+        )
     )
-    options = infer_choice_options(question, corpus)
-    llm_probe = trace.get("pre_verify_llm_probe") or (trace.get("pre_verify_joint_signals") or {}).get("llm_probe")
-    # Reuse the test-flag pre-verify probe when present. Otherwise, only the
-    # bound model thinks on ordinary items; a schema-agnostic joint probe is
-    # added when the item looks like a selection-type question.
+    # Refresh LLM process only if Fate set needs it and early miss.
     probe_ok = isinstance(llm_probe, dict) and llm_probe.get("ok")
-    if (looks_like_selection_question(question) or options.get("is_choice")) and not probe_ok:
+    if answer_set.get("needs_llm_process") and not probe_ok:
         try:
             scores = native_responses(saved.get("row") or {}, corpus)
-            llm_probe = run_choice_probe(
-                question, options, corpus, scores, complete=model_binding.complete,
+            llm_probe = process_question_with_llm(
+                question, corpus, scores, complete=model_binding.complete,
+                options=options, answer_set=answer_set,
             )
+            if isinstance(llm_probe, dict) and llm_probe.get("ok"):
+                thought = sanitize_llm_signal_text(llm_probe.get("answer_draft")) or sanitize_llm_signal_text(thought)
+                real_answer = thought or sanitize_llm_signal_text(release.get("answer"))
+                release = {**release, "model_thought": thought, "answer": real_answer}
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            llm_probe = {"ok": False, "error": "choice_probe_unavailable"}
+            llm_probe = {"ok": False, "error": "answer_set_llm_process_unavailable"}
     signals = collect_official_signals(
         question=question,
         corpus=corpus,
@@ -748,8 +813,7 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         llm_probe=llm_probe if isinstance(llm_probe, dict) else None,
     )
     fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
-    # Weak-but-large-structure: Fate 补齐 after the model thought, then adjudicate.
-    # Skip when a contested winner path already excludes losing field members.
+    # Weak-but-large-structure: Fate 补齐 after LLM process, then adjudicate.
     if not reinforced and not (winner_indexes and early_adj.get("anti_contamination")):
         completion, structured = apply_structure_completion(
             saved.get("row") or {}, saved.get("session") or session, corpus, question, completion, fuzzy,
@@ -757,58 +821,6 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         if structured:
             organized = _merge_reinforcement_sources(organized, corpus, completion)
             trace["evidence_completion"] = completion
-    # Structure 补齐 may arrive after the first thought pass left the Writer empty
-    # (e.g. choice with option text only in the question). One late Writer call
-    # on the post-补齐 pool — still path/evidence write, not a solo Fate answer.
-    if not (thought or "").strip() and organized:
-        try:
-            late_pool = prioritize_write_pool(
-                list(organized),
-                winner_indexes=winner_indexes,
-                exclude_indexes=exclude_indexes,
-                winner_signal_id=winner_signal_id,
-            ) or list(organized)
-            late_primary = {
-                "sources": (
-                    list(winner_indexes)
-                    if winner_indexes
-                    else list(authorized_source_indexes(trace, corpus))
-                ),
-                "answer": "",
-            }
-            late_draft = local_answer(
-                question, late_primary, late_pool, preserve_order=bool(winner_indexes),
-            )
-        except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError):
-            late_draft = None
-        if isinstance(late_draft, dict) and late_draft.get("decision") == "complete":
-            late_thought = " ".join((late_draft.get("answer") or "").split())
-            if late_thought:
-                thought = late_thought
-                steps = list(release.get("steps") or [])
-                steps.append({
-                    "action": "model_thought",
-                    "answer": late_thought,
-                    "raw_answer": late_draft.get("answer") if isinstance(late_draft.get("answer"), str) else "",
-                    "decision": late_draft.get("decision"),
-                    "sources": (
-                        late_draft.get("sources")
-                        if isinstance(late_draft.get("sources"), list)
-                        else []
-                    ),
-                    "phase": "post_structure_completion",
-                })
-                release = {**release, "model_thought": late_thought, "steps": steps}
-                signals = collect_official_signals(
-                    question=question,
-                    corpus=corpus,
-                    responses=native_responses(saved.get("row") or {}, corpus),
-                    thought=thought,
-                    llm_probe=llm_probe if isinstance(llm_probe, dict) else None,
-                )
-                fuzzy = analyze_fuzzy_signals(
-                    question=question, choice_signals=signals, line_signals=signals.get("line_signals"),
-                )
     # Integrated energy field + multi-strong compare (structural mass adjudication).
     ask_responses = native_responses(saved.get("row") or {}, corpus)
     if isinstance(completion, dict):
@@ -816,7 +828,7 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
     multi_strength = compare_multi_strength(
         question, corpus, responses=ask_responses, choice_signals=signals,
     )
-    # Decisive winner signal: Fate writes from that signal's complete content.
+    # Path lock + LLM process signals on the set-individual flow (Writer cancelled).
     release, winner_answered = apply_winner_fate_answer(
         question, corpus, release, multi_strength,
         organized=organized, fuzzy_analysis=fuzzy, choice_signals=signals,
@@ -838,6 +850,56 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         fuzzy_analysis=fuzzy,
         multi_strength=multi_strength,
     )
+    # Emit: map back to the question's option id (A/B/C/D/…) and LLM-explain
+    # why-option / why-answer — skipped when Fate withholds (not required to answer).
+    sel_options = signals.get("options") if isinstance(signals.get("options"), dict) else options
+    discrete_set = (
+        answer_set.get("set_kind") == SET_DISCRETE
+        or (isinstance(signals, dict) and (signals.get("is_choice") or signals.get("option_only")))
+        or len(list((sel_options or {}).get("options") or [])) >= 2
+    )
+    if discrete_set:
+        late_adj = (multi_strength.get("field_adjudication") or {}) if isinstance(multi_strength, dict) else {}
+        flow_label = (
+            (release.get("winner_path") or {}).get("judgment_flow_label")
+            or late_adj.get("judgment_flow_label")
+            or late_adj.get("winner_label")
+        )
+        flow_indexes = list(
+            (release.get("winner_path") or {}).get("judgment_flow_indexes")
+            or late_adj.get("judgment_flow_indexes")
+            or late_adj.get("winner_indexes")
+            or winner_indexes
+            or release.get("sources")
+            or []
+        )
+        fin = finalize_selection_answer_emit(
+            decision=release.get("decision") or "abstain",
+            answer=release.get("answer"),
+            question=question,
+            options=sel_options,
+            corpus=corpus,
+            winner_indexes=flow_indexes,
+            thought=(release.get("model_thought") or thought or "").strip() or None,
+            winner_label=flow_label,
+            llm_ref=None,
+            complete=model_binding.complete if release.get("decision") == "answer" else None,
+        )
+        release = {
+            **release,
+            "answer": fin.get("answer") if release.get("decision") == "answer" else release.get("answer"),
+            "selection_finalize": fin,
+        }
+        if release.get("decision") == "answer" and isinstance(release.get("winner_fate_answer"), dict):
+            release = {
+                **release,
+                "winner_fate_answer": {
+                    **release["winner_fate_answer"],
+                    "selection_option_id": fin.get("label"),
+                    "selection_explained": bool(fin.get("explained")),
+                    "method": fin.get("reason") or release["winner_fate_answer"].get("method"),
+                },
+            }
     trace["step_correction"] = release
     trace["fate_final"] = release.get("fate_final") or {"authority": "fate", "policy": VERIFIED_POLICY}
     result.update(
@@ -846,9 +908,14 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         fate_coverage=trace,
         step_correction=release,
         model_thought=release.get("model_thought") or next(
-            (step.get("answer") for step in release.get("steps") or [] if step.get("action") == "model_thought"),
+            (
+                step.get("answer") for step in release.get("steps") or []
+                if step.get("action") in {"model_thought", "llm_process_signal"}
+            ),
             "",
         ),
+        fate_answer_set=trace.get("fate_answer_set"),
+        writer_cancelled=True,
         question_facets=list(facets),
         engine_decision=trace.get("engine_decision"),
         engine_reason=trace.get("engine_reason"),

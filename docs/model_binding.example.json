@@ -2,5 +2,5 @@
   "model": "mistral-24b-valhalla-q4",
   "base_url": "http://127.0.0.1:18082/v1",
   "protocol": "openai_compatible",
-  "note": "Example official binding. Copy to data/model_binding.json (gitignored) or set VALHALLA_MODEL_BINDING. Official stages use valhalla_server.model_binding, not a llama.cpp client API. This does not load a model into ValhallaBase."
+  "note": "Example official binding. Copy to data/model_binding.json (gitignored) or set VALHALLA_MODEL_BINDING. For fast local tests use profile smoke (qwen2.5-0.5b @ http://127.0.0.1:18083/v1) via VALHALLA_MODEL_PROFILE=smoke or model_binding.bind_profile('smoke'). Official stages use valhalla_server.model_binding, not a llama.cpp client API."
 }

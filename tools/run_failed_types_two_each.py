@@ -140,9 +140,13 @@ def main() -> int:
     sys.path.insert(0, str(ROOT))
     from valhalla_server import model_binding
     if model_binding.resolve() is None:
-        model_binding.bind_local(model="mistral-24b-valhalla-q4", base_url="http://127.0.0.1:18082/v1")
+        profile = os.environ.get("VALHALLA_MODEL_PROFILE", "").strip()
+        if profile:
+            model_binding.bind_profile(profile)
+        else:
+            model_binding.bind_local(model="mistral-24b-valhalla-q4", base_url="http://127.0.0.1:18082/v1")
     if not model_binding.health():
-        raise RuntimeError("Bound model is unavailable")
+        raise RuntimeError(f"Bound model is unavailable: {model_binding.status()}")
 
     jobs = build_jobs()
     calls: list[dict] = []
@@ -271,8 +275,11 @@ def main() -> int:
                 rec["field_reasons"] = (reading.get("field") or {}).get("reasons")
                 if group == "choice":
                     options = infer_choice_options(spec["question"], doc["lines"])
-                    rec["answer_label"] = leading_option_from_text(answer, options)
-                    rec["thought_label"] = leading_option_from_text(result.get("model_thought") or "", options)
+                    answer_core = answer.split("\n\nWhy this option", 1)[0].split("\n\nWhy this answer", 1)[0]
+                    thought_core = (result.get("model_thought") or "").split("\n\nWhy this option", 1)[0]
+                    fin = result.get("selection_finalize") if isinstance(result.get("selection_finalize"), dict) else {}
+                    rec["answer_label"] = fin.get("label") or leading_option_from_text(answer_core, options)
+                    rec["thought_label"] = leading_option_from_text(thought_core, options)
                     rec["strict_label_correct"] = rec["answer_label"] == spec["gold"]
                 else:
                     tokens = {s.casefold() for s in re.findall(r"[A-Za-z0-9_'-]+", answer)}

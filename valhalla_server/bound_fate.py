@@ -309,7 +309,7 @@ def _complete_batch(question: str, batch: list[tuple[int, str]], *, retry: bool 
             "type": "json_schema",
             "json_schema": {"name": PROBE_POLICY, "schema": _schema_for([index for index, _ in batch])},
         },
-        timeout=50,
+        timeout=float(os.environ.get("VALHALLA_TEST_FATE_PROBE_TIMEOUT") or 300),
     )
 
 

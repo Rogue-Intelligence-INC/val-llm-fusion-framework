@@ -61,7 +61,31 @@ class CachePurgeTests(unittest.TestCase):
         self.assertGreaterEqual(report["bytes"], 1000)
 
     def test_purge_missing_dir_is_noop(self):
-        self.assertEqual(runtime.purge_stale_cache(self.cache / "nope")["files"], 0)
+        report = runtime.purge_stale_cache(self.cache / "nope")
+        self.assertEqual(report["files"], 0)
+        self.assertFalse(report.get("skipped"))
+
+    def test_purge_skips_default_and_old_isolated_product_caches(self):
+        default = Path(config.ROOT) / "runtime" / ".cache"
+        old = Path(config.ROOT) / "output" / "eval-boost-p0p1-20261126" / "isolated-cache"
+        t46 = Path(config.ROOT) / "output" / "local-official-fate-20261126" / "isolated-cache"
+        for path in (default, old, t46):
+            self.assertTrue(runtime.cache_purge_blocked(path), path)
+            before = list(path.rglob("*")) if path.exists() else []
+            report = runtime.purge_stale_cache(path)
+            after = list(path.rglob("*")) if path.exists() else []
+            self.assertTrue(report["skipped"], path)
+            self.assertEqual(report["reason"], "protected_product_cache")
+            self.assertEqual(report["files"], 0)
+            self.assertEqual(report["dirs"], 0)
+            self.assertEqual(before, after)
+
+    def test_live_random_suffix_with_underscore_is_preserved(self):
+        mine = self.cache / f"valhalla_base_{os.getpid()}_ab_cd.exe"
+        mine.write_bytes(b"MZ")
+        report = runtime.purge_stale_cache(self.cache)
+        self.assertTrue(mine.exists())
+        self.assertEqual(report['kept'], 1)
 
     def test_pid_alive(self):
         self.assertTrue(runtime.pid_alive(os.getpid()))

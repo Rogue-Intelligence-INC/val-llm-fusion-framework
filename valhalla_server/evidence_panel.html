@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valhalla | Evidence Workspace</title>
+<style>
+:root{color-scheme:light;--paper:#f4f4ee;--white:#fff;--ink:#172923;--quiet:#4d6258;--line:#d5ded5;--green:#205742;--green-bg:#e8f2ea;--amber:#804c1d;--amber-bg:#f9eddb}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+header{background:#142e25;color:#f7faf7}header .wrap{padding:18px 24px;display:flex;justify-content:space-between;align-items:center;gap:14px}
+.wrap{max-width:1112px;margin:auto;padding:0 24px}.brand{font:600 24px Georgia,serif;letter-spacing:.035em}.gateway{font-size:.82rem;color:#d1e4d9}
+main{margin:32px auto 56px}h1{font:500 clamp(2rem,4vw,3.35rem)/1.1 Georgia,serif;margin:0 0 8px;letter-spacing:-.04em}h2{font-size:1.07rem;margin:0}h3{font-size:.87rem;margin:0 0 6px}
+.intro p{color:var(--quiet);margin:0 0 24px}.layout{display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start}
+.pane{background:var(--white);border:1px solid var(--line);border-radius:12px;padding:22px;min-width:0}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.spread{justify-content:space-between}.field{display:grid;gap:5px}.field+ .field,.space{margin-top:12px}
+.field label,.label{color:var(--quiet);font-size:.80rem;font-weight:650}.field input,.field textarea,.row input{font:inherit;padding:9px 10px;border:1px solid #b7c9bd;border-radius:7px;color:var(--ink);background:#fcfdfb;width:100%}
+textarea{resize:vertical;min-height:64px}button{font:inherit;font-size:.86rem;font-weight:650;padding:8px 12px;border:1px solid var(--line);border-radius:7px;background:#f7faf7;color:var(--green);cursor:pointer}
+button.primary{background:var(--green);color:#fff;border-color:var(--green)}button:disabled{opacity:.55;cursor:wait}button:hover:not(:disabled){filter:brightness(.95)}
+:focus-visible{outline:3px solid #76a18a;outline-offset:2px}details{margin-top:15px;border-top:1px solid var(--line);padding-top:12px}summary{font-weight:650;cursor:pointer}
+.session-box{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end}.session-box .field+ .field{margin:0}
+.doc-fields{display:grid;grid-template-columns:1fr 1fr;gap:9px}.doc-fields .field{margin:0}.doc-fields .wide{grid-column:1 / -1}
+.document{background:#eff4ef;border-radius:8px;padding:10px 12px;margin-top:13px;color:var(--green);font-size:.88rem;overflow-wrap:anywhere}
+.chip{display:inline-block;padding:4px 9px;border-radius:20px;background:#edf0eb;color:var(--quiet);font-size:.78rem;font-weight:700}.chip.answer{background:var(--green-bg);color:var(--green)}.chip.abstain{background:var(--amber-bg);color:var(--amber)}
+.answer-line{font-size:1.28rem;margin:18px 0;min-height:2.6em;white-space:pre-line;overflow-wrap:anywhere}.citation{border-left:3px solid #6e9980;background:#eef4ee;padding:14px;margin:10px 0 0;border-radius:0 7px 7px 0;overflow-wrap:anywhere}
+blockquote{white-space:pre-wrap;margin:8px 0 0}.meta{font-size:.84rem;color:var(--quiet);overflow-wrap:anywhere}.trace{display:grid;grid-template-columns:8.3rem minmax(0,1fr);gap:8px;font-size:.83rem;margin:16px 0 0}.trace dt{color:var(--quiet)}.trace dd{margin:0;overflow-wrap:anywhere}
+.info{min-height:1.45em;font-size:.86rem;color:var(--quiet);margin:10px 0 0}.error{color:#972d28}code{font: .86em Consolas,monospace}[hidden]{display:none!important}
+@media(max-width:750px){.layout{grid-template-columns:1fr}.pane{padding:17px}main{margin-top:23px}.wrap{padding-inline:16px}}
+</style>
+</head>
+<body>
+<header><div class="wrap"><span class="brand">Valhalla</span><span class="gateway" id="gateway">Evidence Workspace</span></div></header>
+<main class="wrap">
+  <div class="intro"><h1>Evidence Workspace</h1><p>Ask a question and inspect the source, version, and decision behind the answer.</p></div>
+  <div class="layout">
+    <section class="pane" aria-labelledby="workspace-heading">
+      <h2 id="workspace-heading">Workspace</h2>
+      <div class="field space"><label for="key">API key</label><input id="key" type="password" autocomplete="off" placeholder="Enter your gateway key"></div>
+      <div class="session-box space">
+        <div class="field"><label for="session">Session</label><input id="session" value="release-demo" maxlength="128" spellcheck="false"></div>
+        <button id="open" type="button">Open session</button>
+      </div>
+      <div class="document" id="document">Open a session to see its active document.</div>
+      <form id="ask" class="space">
+        <div class="field"><label for="question">Question</label><textarea id="question" required maxlength="2000" rows="2">What is Project Aurora's approved firmware version?</textarea></div>
+        <details class="space"><summary>Check separate facts</summary><div class="field"><label for="facets">Up to four questions, one per line</label><textarea id="facets" rows="2"></textarea></div></details>
+        <button type="submit" class="primary space">Ask Valhalla</button>
+      </form>
+      <p class="info" id="status" role="status" aria-live="polite"></p>
+      <details id="editor" open>
+        <summary>Activate a document version</summary>
+        <div class="row space"><span class="label">Synthetic demo</span><button id="load-old" type="button">Load v1</button><button id="load-new" type="button">Load v2</button></div>
+        <form id="activate" class="space">
+          <div class="doc-fields">
+            <div class="field wide"><label for="title">Document title</label><input id="title" required maxlength="160"></div>
+            <div class="field"><label for="version">Version</label><input id="version" required maxlength="64"></div>
+            <div class="field"><label for="date">Effective date</label><input id="date" type="date"></div>
+            <div class="field wide"><label for="text">Original text</label><textarea id="text" required rows="2"></textarea></div>
+          </div>
+          <button type="submit" class="space">Activate this version</button>
+        </form>
+      </details>
+    </section>
+    <section class="pane" aria-labelledby="evidence-heading" aria-live="polite">
+      <div class="row spread"><h2 id="evidence-heading">Answer &amp; evidence</h2><span id="decision" class="chip">Awaiting question</span></div>
+      <div class="answer-line" id="answer">Your answer will appear here.</div>
+      <div id="citation" class="citation" hidden><h3>Quoted sources</h3><div class="meta" id="source-meta"></div><blockquote id="source-text"></blockquote><div id="additional-sources"></div></div>
+      <div class="meta" id="no-citation" hidden>No source cited.</div>
+      <dl class="trace" id="trace" hidden>
+        <dt>Session</dt><dd id="trace-session"></dd>
+        <dt>Active version</dt><dd id="trace-version"></dd>
+        <dt>Decision reason</dt><dd id="trace-reason"></dd>
+        <dt>Native decision</dt><dd id="trace-engine"></dd>
+        <dt>Added at question</dt><dd id="trace-context"></dd>
+      </dl>
+    </section>
+  </div>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const set = (id, value) => { byId(id).textContent = value; };
+const model = "unified-core-v1";
+const reasons = {
+  no_document: "This session has no active document.",
+  all_facets_fate_verified: "Fate verified a source for each requested fact.",
+  one_or_more_facets_unverified: "Fate could not verify a source for every requested fact.",
+  fate_native_conflict: "Fate detected conflicting evidence.",
+  native_probe_unavailable: "The evidence check could not be completed."
+};
+function loadDemo(version) {
+  const old = version === "v1";
+  byId("title").value = "Aurora Firmware Release Note";
+  byId("version").value = version;
+  byId("date").value = old ? "2026-10-01" : "2026-11-01";
+  byId("text").value = "Project Aurora's approved firmware version is " + (old ? "FW-101." : "FW-102.");
+}
+let workspaceGeneration = 0;
+function clearAnswer() {
+  set("decision", "Awaiting question");
+  byId("decision").className = "chip";
+  set("answer", "Your answer will appear here.");
+  for (const id of ["citation", "no-citation", "trace"]) byId(id).hidden = true;
+  set("source-text", "");
+  set("source-meta", "");
+  byId("additional-sources").replaceChildren();
+}
+function showSession(result) {
+  const doc = result.document;
+  set("gateway", "Gateway instance " + result.gateway_instance);
+  set("document", doc ? doc.title + " · " + doc.version + (doc.effective_date ? " · Effective " + doc.effective_date : "") : "No active document in " + result.session_id + ".");
+}
+function showAnswer(result) {
+  const answered = result.decision === "answer";
+  set("decision", answered ? "Answer" : "Abstain");
+  byId("decision").className = "chip " + result.decision;
+  set("answer", answered ? result.answer : "I can’t determine that from this session.");
+  const [source, ...additional] = result.citations || [];
+  byId("citation").hidden = !source;
+  byId("no-citation").hidden = !!source;
+  if (source) {
+    set("source-meta", [source.title, source.version, source.effective_date && "Effective " + source.effective_date, "Line " + source.line].filter(Boolean).join(" · "));
+    set("source-text", source.text);
+    for (const citation of additional) {
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = [citation.title, citation.version, citation.effective_date && "Effective " + citation.effective_date, "Line " + citation.line].filter(Boolean).join(" · ");
+      const quote = document.createElement("blockquote");
+      quote.textContent = citation.text;
+      byId("additional-sources").append(meta, quote);
+    }
+  }
+  byId("trace").hidden = false;
+  set("trace-session", result.session_id);
+  const doc = result.document;
+  set("trace-version", doc ? doc.version + " · " + doc.revision_id.slice(0, 12) : "None");
+  set("trace-reason", reasons[result.reason] || result.reason);
+  set("trace-engine", result.engine_decision ? [result.engine_decision, result.engine_reason].filter(Boolean).join(" · ") : "No active document");
+  set("trace-context", result.question_context_lines + " source lines");
+}
+async function request(action, fields = {}) {
+  const generation = workspaceGeneration;
+  const controls = Array.from(document.querySelectorAll("button, input, textarea"));
+  controls.forEach(control => { control.disabled = true; });
+  byId("status").className = "info";
+  set("status", action === "activate" ? "Activating the document…" : "Contacting the gateway…");
+  clearAnswer();
+  try {
+    const key = byId("key").value.trim();
+    const headers = {"Content-Type": "application/json"};
+    if (key) headers.Authorization = "Bearer " + key;
+    const response = await fetch("/v1/evidence/" + action, {
+      method: "POST", headers,
+      body: JSON.stringify({model, session_id: byId("session").value.trim(), ...fields})
+    });
+    const result = await response.json();
+    if (generation !== workspaceGeneration) { set("status", "Workspace changed. Open the selected session."); return; }
+    if (!response.ok) throw new Error(response.status === 401 ? "Enter a valid API key." : result.error || "Gateway request failed.");
+    showSession(result);
+    if (action === "ask") showAnswer(result);
+    set("status", action === "activate" ? "Version active." : action === "session" ? "Session opened." : "Answer received.");
+  } catch (error) {
+    byId("status").className = "info error";
+    set("status", error instanceof TypeError ? "Gateway is offline. Reconnect and try again." : error.message);
+  } finally {
+    controls.forEach(control => { control.disabled = false; });
+  }
+}
+for (const id of ["session", "key"]) {
+  byId(id).addEventListener("input", () => {
+    workspaceGeneration++;
+    clearAnswer();
+    set("document", "Open or ask in the selected session.");
+    set("status", "");
+  });
+}
+byId("load-old").addEventListener("click", () => loadDemo("v1"));
+byId("load-new").addEventListener("click", () => loadDemo("v2"));
+byId("open").addEventListener("click", () => request("session"));
+byId("activate").addEventListener("submit", event => {
+  event.preventDefault();
+  request("activate", Object.fromEntries(["title", "version", "date", "text"].map(
+    id => [id === "date" ? "effective_date" : id, byId(id).value])));
+});
+byId("ask").addEventListener("submit", event => {
+  event.preventDefault();
+  const facets = byId("facets").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  request("ask", {question: byId("question").value, ...(facets.length ? {facets} : {})});
+});
+loadDemo("v1");
+</script>
+</body>
+</html>

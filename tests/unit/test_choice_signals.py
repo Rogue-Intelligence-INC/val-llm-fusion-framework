@@ -2,13 +2,48 @@
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
+from unittest import mock
 
 from valhalla_server import choice_signals as cs
 
 
 class InferChoiceOptionsTests(unittest.TestCase):
+    def test_plain_list_likert_without_letters(self):
+        question = (
+            "How satisfied are you with the product overall?\n"
+            "Very satisfied\n"
+            "Satisfied\n"
+            "Neither satisfied nor dissatisfied\n"
+            "Dissatisfied\n"
+            "Very dissatisfied"
+        )
+        opts = cs.infer_choice_options(question, None)
+        self.assertTrue(opts["is_choice"])
+        self.assertEqual(opts["scheme"], "plain_list")
+        self.assertIn("Very satisfied", opts["options"])
+        self.assertIn("Very dissatisfied", opts["options"])
+        self.assertGreaterEqual(len(opts["options"]), 4)
+
+    def test_inline_enum_parenthetical_and_chinese_chat(self):
+        en = cs.infer_choice_options(
+            "What is your preferred method of communication? (Phone, Email, Chat, In-person)",
+            None,
+        )
+        self.assertTrue(en["is_choice"])
+        self.assertEqual(en["scheme"], "inline_enum")
+        self.assertEqual(en["options"][:4], ["Phone", "Email", "Chat", "In-person"])
+        zh = cs.infer_choice_options(
+            "帮我选一个适合新手的方案：便宜云主机、本地Docker、托管Serverless，还是先别上线？",
+            None,
+        )
+        self.assertTrue(zh["is_choice"])
+        self.assertEqual(zh["scheme"], "inline_enum")
+        self.assertIn("便宜云主机", zh["options"])
+        self.assertIn("先别上线", zh["options"])
+
     def test_latin_marked_options(self):
         question = (
             "Which city is the capital?\n"
@@ -167,8 +202,11 @@ class InferChoiceOptionsTests(unittest.TestCase):
         self.assertIn(0, field.get("ranked_indexes") or [])
         self.assertFalse(field.get("similar_groups"))
         self.assertTrue(field.get("option_only"))
-        # LLM probe judgment is strong reference once done (not boost/fuzzy).
-        self.assertEqual(collected.get("llm_strong_reference"), "A")
+        # LLM process emits scores into option_signals; no judgment lock.
+        self.assertIsNone(collected.get("llm_strong_reference"))
+        self.assertTrue(collected.get("llm_process_signals"))
+        opt_sigs = (collected.get("option_signals") or {}).get("signals") or {}
+        self.assertEqual((opt_sigs.get("A") or {}).get("llm"), 0.9)
         by_label = {g["label"]: g for g in groups}
         self.assertEqual(by_label["A"]["fate_native"], 2.4)
         self.assertEqual(by_label["A"]["member_indexes"], [0])
@@ -237,6 +275,91 @@ class JointSignalTests(unittest.TestCase):
         self.assertEqual(joint, 0.8)
         joint, source = cs.blend_joint_scores(None, 0.9)
         self.assertEqual(source, "llm_only_boost_unavailable")
+        joint, source = cs.blend_joint_scores(0.8, 0.6, 0.85)
+        self.assertIn("writer", source)
+        self.assertGreater(joint, 0.6)
+
+    def test_boost_option_signals_are_grounded_not_empty(self):
+        options = {
+            "options": ["A", "B"],
+            "option_texts": {
+                "A": "maternity leave for women alone",
+                "B": "sex discrimination under national law",
+            },
+        }
+        corpus = [
+            "Ginsburg does not support providing maternity leave for women alone.",
+            "unrelated weather notes",
+        ]
+        equation = {"A": 9.0, "B": 1.0}
+        with mock.patch.object(cs, "_fate_connect_scores", return_value={}):
+            boost = cs.boost_option_signals(
+                "Which?", corpus, options, fate_scores=equation,
+            )
+        self.assertIsNotNone(boost["A"]["boost"])
+        self.assertGreater(boost["A"]["boost"], 0)
+        self.assertTrue(boost["A"]["evidence_indexes"])
+        self.assertEqual(boost["A"]["source"], "fate_whole_ask_equation")
+
+    def test_satisfied_not_substring_of_dissatisfied(self):
+        self.assertEqual(cs.option_signal_similarity("Satisfied", "Dissatisfied with latency"), 0.0)
+        self.assertEqual(cs.option_signal_similarity("Satisfied", "user wrote Very satisfied"), 1.0)
+
+    def test_schema_placeholders_are_rejected(self):
+        self.assertTrue(cs.is_llm_schema_placeholder("signal draft only"))
+        self.assertTrue(cs.is_llm_schema_placeholder("label or short enum id"))
+        self.assertTrue(cs.is_llm_schema_placeholder("what the user is asking"))
+        self.assertEqual(cs.sanitize_llm_signal_text("signal draft only"), "")
+        self.assertEqual(cs.sanitize_llm_signal_text("5479144"), "5479144")
+        raw = (
+            '{"is_choice": true, "options": ["label or short enum id"], '
+            '"scores": {"0-1": 0.8}, "leading": "peak option id or null", '
+            '"answer_draft": "signal draft only", "line_scores": {"id": 0.5}, '
+            '"supporting_line_ids": []}'
+        )
+        parsed = cs.parse_llm_probe(raw, {"options": ["A", "B"]})
+        self.assertTrue(parsed["ok"])
+        self.assertIsNone(parsed["leading"])
+        self.assertEqual(parsed["options"], ["A", "B"])
+        self.assertEqual(parsed["option_scores"], {})
+        self.assertEqual(parsed["line_scores"], {})
+        gated = cs.fate_intervene_llm_probe({
+            "ok": True,
+            "answer_draft": "signal draft only",
+            "ask_core": "what the user is asking",
+            "leading": "label or short enum id",
+            "options": ["A", "B"],
+            "option_scores": {"A": 0.9},
+        })
+        self.assertTrue(gated["fate_intervened"])
+        self.assertEqual(gated["answer_draft"], "")
+        self.assertIsNone(gated["leading"])
+        self.assertIn("forbid_schema_parroting", gated["fate_intervention"]["policy"])
+
+    def test_option_strength_is_whole_ask_equation_not_line_aggregate(self):
+        """Strength comes from Fate equation on whole ask; connect only grounds."""
+        options = {
+            "options": ["Very satisfied", "Dissatisfied"],
+            "option_texts": {
+                "Very satisfied": "Very satisfied",
+                "Dissatisfied": "Dissatisfied",
+            },
+            "scheme": "plain_list",
+        }
+        corpus = [
+            "NPS follow-up: user wrote Very satisfied and recommended to a colleague.",
+            "Ticket note: Dissatisfied with onboarding latency last week.",
+        ]
+        ask = cs.whole_ask_unit("How satisfied?", corpus)
+        self.assertEqual(ask, "How satisfied?")
+        # Corpus is signal-fed, never concatenated into the ask unit.
+        self.assertNotIn("NPS follow-up", ask)
+        equation = {"Very satisfied": 8.0, "Dissatisfied": 3.0}
+        with mock.patch.object(cs, "fate_option_native_scores", return_value=equation):
+            boost = cs.boost_option_signals("How satisfied?", corpus, options, fate_scores=equation)
+        self.assertEqual(boost["Very satisfied"]["boost"], 1.0)
+        self.assertLess(boost["Dissatisfied"]["boost"], 1.0)
+        self.assertEqual(boost["Very satisfied"]["source"], "fate_whole_ask_equation")
 
     def test_leading_option_from_thought_is_scheme_agnostic(self):
         roman = {"options": ["I", "II", "III"], "scheme": "roman"}
@@ -278,6 +401,46 @@ class JointSignalTests(unittest.TestCase):
         indexes = cs.strong_capture_indexes(lines, threshold=0.35, cap=2)
         self.assertEqual(indexes, [1, 2])
 
+    def test_probe_evidence_uses_fate_similarity_without_line_or_char_caps(self):
+        """Probe excerpt: all positive-similarity lines, full text — no 12/360 caps."""
+        long_body = ("maternity leave for women alone. " * 40).strip()
+        options = {
+            "options": ["B", "D"],
+            "scheme": "latin",
+            "option_texts": {
+                "B": "sex discrimination by the nation and the law",
+                "D": "maternity leave for women alone",
+            },
+        }
+        corpus = [
+            "unrelated weather report about rain",
+            "Justice argued sex discrimination by the nation and the law in Struck.",
+            long_body,
+            "another unrelated sports scoreline",
+        ]
+        # Force unbound Jaccard path (no Fate binding required).
+        with mock.patch.object(cs, "_fate_connect_scores", return_value={}):
+            rows = cs.probe_evidence_by_fate_similarity(
+                "Which claim matches the brief?", options, corpus, responses={2: 3.0},
+            )
+            messages = cs.build_choice_probe_messages(
+                "Which claim matches the brief?", options, corpus, responses={2: 3.0},
+            )
+        indexes = [row["index"] for row in rows]
+        self.assertIn(1, indexes)
+        self.assertIn(2, indexes)
+        self.assertNotIn(0, indexes)
+        self.assertGreaterEqual(len(indexes), 2)
+        # Full line text preserved (no 360-char truncate).
+        by_index = {row["index"]: row["text"] for row in rows}
+        self.assertEqual(by_index[2], long_body)
+        self.assertGreater(len(by_index[2]), 360)
+        user = json.loads(messages[1]["content"])
+        excerpt_ids = [item["id"] for item in user["evidence_lines"]]
+        self.assertEqual(set(excerpt_ids), set(indexes))
+        excerpt_by_id = {item["id"]: item["text"] for item in user["evidence_lines"]}
+        self.assertEqual(excerpt_by_id[2], long_body)
+
     def test_flag_is_off_by_default(self):
         os.environ.pop(cs.JOINT_STRENGTHEN_ENV, None)
         self.assertFalse(cs.joint_signal_strengthen_enabled())
@@ -308,6 +471,99 @@ class JointSignalTests(unittest.TestCase):
         self.assertTrue(cs.looks_like_selection_question("Which of the following is correct? A. 1 B. 2"))
         self.assertFalse(cs.looks_like_selection_question("What year was the treaty signed?"))
 
+
+class SelectionLlmProcessAndFinalizeTests(unittest.TestCase):
+    def _options(self):
+        return {
+            "is_choice": True,
+            "scheme": "latin",
+            "options": ["A", "B", "C", "D"],
+            "option_texts": {
+                "A": "alpha city",
+                "B": "bravo town",
+                "C": "charlie harbor",
+                "D": "delta ridge",
+            },
+            "source": "question",
+        }
+
+    def test_process_selection_locks_option_ids(self):
+        options = self._options()
+        corpus = ["charlie harbor appears in the brief.", "unrelated weather"]
+
+        class _Done:
+            text = json.dumps({
+                "is_choice": True,
+                "options": ["X", "Y"],
+                "scores": {"C": 0.9, "B": 0.2, "X": 0.1},
+                "leading": "C",
+                "line_scores": {"0": 0.8},
+                "supporting_line_ids": [0],
+            })
+            model = "mock"
+
+        out = cs.process_selection_with_llm(
+            "Which place?\nA. alpha city\nB. bravo town\nC. charlie harbor\nD. delta ridge",
+            options,
+            corpus,
+            complete=lambda *a, **k: _Done(),
+        )
+        self.assertTrue(out["ok"])
+        self.assertTrue(out.get("signal_only"))
+        self.assertEqual(out["phase"], "llm_process_answer_set_signals")
+        self.assertEqual(out["options"], ["A", "B", "C", "D"])
+        self.assertEqual(out["leading"], "C")
+        self.assertEqual(out["option_scores"].get("C"), 0.9)
+        self.assertNotIn("X", out["option_scores"])
+        # Process is not a judgment lock.
+        self.assertIsNone(cs.llm_judgment_strong_reference(llm_probe=out, options=options))
+
+    def test_finalize_corrects_to_option_id_and_explains(self):
+        options = self._options()
+        calls = []
+
+        class _Explain:
+            text = json.dumps({
+                "why_option": "C matches the harbor evidence.",
+                "why_answer": "The brief names charlie harbor.",
+            })
+            model = "mock"
+
+        def complete(*a, **k):
+            calls.append(1)
+            return _Explain()
+
+        fin = cs.finalize_selection_answer_emit(
+            decision="answer",
+            answer="charlie harbor",
+            question="Which place?",
+            options=options,
+            corpus=["charlie harbor appears in the brief."],
+            winner_indexes=[0],
+            llm_ref="A",  # ignored — signal step must not lock
+            complete=complete,
+        )
+        self.assertTrue(fin["corrected"])
+        self.assertTrue(fin["explained"])
+        self.assertEqual(fin["label"], "C")
+        self.assertEqual(fin["reason"], "selection_option_content_match")
+        self.assertTrue(fin["answer"].startswith("C. charlie harbor"))
+        self.assertIn("Why this option (C):", fin["answer"])
+        self.assertIn("Why this answer:", fin["answer"])
+        self.assertEqual(len(calls), 1)
+
+    def test_finalize_skips_explain_when_not_answering(self):
+        fin = cs.finalize_selection_answer_emit(
+            decision="abstain",
+            answer="",
+            question="Which place?",
+            options=self._options(),
+            llm_ref="C",
+            complete=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no llm")),
+        )
+        self.assertEqual(fin["reason"], "not_required_to_answer")
+        self.assertFalse(fin["corrected"])
+        self.assertFalse(fin["explained"])
 
 
 class OfficialDecisionGateTests(unittest.TestCase):

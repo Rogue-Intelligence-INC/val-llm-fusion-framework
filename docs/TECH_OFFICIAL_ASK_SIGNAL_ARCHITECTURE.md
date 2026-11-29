@@ -2,7 +2,7 @@
 
 | | |
 |--|--|
-| **版本** | **v20261128.2** |
+| **版本** | **v20261128.4** |
 | **角色** | 当前链路**唯一**架构详述（以本文为准） |
 | **分支** | `feat/mcq-option-signals-temp-joint-strength-20261127` |
 | **日总结** | [`docs/releases/daily-work-20261128.md`](releases/daily-work-20261128.md) |
@@ -14,7 +14,7 @@
 
 ## 1. 一句话
 
-Fate 只负责放出；Valhalla 用**语料结构**切模块、算能量、提名写池；选项论题用 **Fate/Jaccard 连接**接地；裁决按「结构强度优先」；**有唯一论题胜者则放行**；无唯一胜者则将**集合信号折成一个路径信号再放行**；完全无路径才据答；**LLM probe 判定做完即为强参考**（Writer 不得凭写池正文翻盘字母）；结构 `winner_label` 永不直接当作答案；boost/fuzzy 仅输出参考。
+Fate 独占放出（**Writer 已取消**）；Valhalla 用**语料结构**切模块、算能量、提名写池；Fate 被动形成答案集（离散/开放/模糊对立），绑定 LLM 对所有题只做 **process 信号分析**，不锁答案；选项论题用 **Fate/Jaccard 连接**接地，强度走整问 Fate 方程；裁决按「结构强度优先」；有唯一论题胜者放行，无唯一胜者将**集合信号折成一个路径信号再放行**，完全无路径才据答；泛选择信号（A/甲/模糊）在放行时**作答或补齐**；boost/fuzzy 与 LLM process 分数合成一路联合信号供 Fate 裁决。
 
 ---
 
@@ -23,17 +23,17 @@ Fate 只负责放出；Valhalla 用**语料结构**切模块、算能量、提�
 ```mermaid
 flowchart TD
   Q[Question + Document] --> V[verify / facets]
-  V --> P[bound Fate probe<br/>native line scores]
-  P --> S[collect_official_signals<br/>option connect + selection field]
+  V --> A[detect_fate_answer_set<br/>discrete / open / fuzzy]
+  A --> P[bound Fate probe<br/>native line scores]
+  P --> L[process_question_with_llm<br/>signals only, no lock]
+  L --> S[collect_official_signals<br/>Fate boost + LLM process + Writer-rating metric]
   S --> N[nominate_write_pool_indexes]
   N --> O[organize / candidate_pool]
-  O --> W[Writer thought]
-  W --> C[structure 补齐]
+  O --> C[structure 补齐 / flow lock]
   C --> M[multi_strength + winner path]
-  M --> L{LLM probe<br/>strong ref?}
-  L -->|yes + letter conflict| R[restore probe judgment]
-  L -->|agree / no probe| E[Fate emit]
-  R --> E
+  M --> F[fate_coverage.decide_official_output<br/>Fate sole emitter]
+  F -->|answer| X[selection finalize<br/>option id + why-only on emit]
+  F -->|abstain| Y[abstain, no answer text]
 ```
 
 写池是**单一集合**，通道并列进入，无暗区旁路：
@@ -141,13 +141,18 @@ flowchart TD
 
 | 通道 | 角色 |
 |------|------|
-| 结构 `winner_label` | **路径身份 only** — 永不写入官方答案 |
-| boost / fuzzy joint pack | **输出参考** — 不发明选择强度、不锁字母 |
-| **LLM probe 判定**（`leading` / unique max scores） | **强参考** — 判定做完后，Writer 不得凭写池正文翻成别的字母 |
-| Writer on path | 在放行路径上作答；若与 probe 字母冲突 → 恢复 probe 判定正文 |
+| 结构 / 内容 / probe 解析出的选项信号（A / 甲 / 模糊） | **放行时作答或补齐**（`finalize_selection_answer_emit`） |
+| Fate 整问方程 boost + LLM process + Writer 评分 | 合并为一路 `joint` 强度（`blend_joint_scores`），只作信号，不单独定案 |
+| **LLM process** | **信号步骤**：分析选项/内容/ask-core；`llm_judgment_strong_reference()` 恒为 `None`，不锁路径、不覆盖答案 |
+| Fate | **唯一** emit/abstain 权威（`decide_official_output`） |
 
-- 仅 numbered / assign 类结构 readout 可作形式 hint（集合题）。
-- `llm_strong_reference` 由 `collect_official_signals` 写出；`apply_winner_fate_answer` / `integrate_official_answer` 共同执行。
+Probe 证据摘录（`probe_evidence_by_fate_similarity`）：
+
+- 题干 + 各选项论题 → Fate 信号相似度 / 连接为正的语料行（unbound 时 Jaccard）并上 native Fate 激活行。
+- **无**固定行数帽、**无**固定字数截断（`LLM_PROCESS_EVIDENCE_CAP=24`）；归类只看信号相似度是否为正。
+
+- 结构化 readout（numbered / assign）只作形式 hint；`selection_option` 路径 readout 恒为 `selection_path_only`，永不直接当答案。
+- Schema 复读（`"0-1"`、`"boolean"`、类型联合、示例占位文案）由 `fate_intervene_llm_probe` / `sanitize_llm_signal_text` 清除；`apply_winner_fate_answer` 走 `resolve_judgment_flow` 锁定单一集合流，只加证据、不换流。
 
 ---
 
@@ -155,12 +160,13 @@ flowchart TD
 
 | 文件 | 职责 |
 |------|------|
+| `fate_answer_set.py` | Fate 被动答案集：discrete / open_span / fuzzy_opposition / none |
 | `pool_nomination.py` | 模块切分、能量、写池提名 |
-| `choice_signals.py` | 连接、selection field、集合折信号、`llm_judgment_strong_reference` |
-| `evidence.py` | 早选择 + nominator；path Writer；LLM 强参考；label 禁令 |
-| `multi_strength.py` | 多强比较；integrate 时强制 LLM 强参考 |
+| `choice_signals.py` | 连接、整问 Fate 方程、LLM process 信号、三路 joint、集合折信号、流锁定、选项 finalize；强参考钩子已弃用 |
+| `evidence.py` | 答案集 → process → 信号 → 写池 → 流锁定 → Fate 终裁；`writer_cancelled=True` |
+| `multi_strength.py` | 多强比较；流锁定与集合个体裁决接入 |
 | `sequence_signals.py` | 组相似度、VAR / numbered |
-| `evidence_completion.py` | candidate 优先 includes |
+| `evidence_completion.py` | candidate 优先 includes；schema 复读清除 |
 | `tools/run_one_choice_item.py` | 单题 longbench choice 重放 |
 | `tools/run_failed_types_two_each.py` | 失败族两题重放 |
 
@@ -178,9 +184,11 @@ python tools/run_failed_types_two_each.py --out output/failed-types-two-each-<ta
 
 ---
 
-## 7. 当前实测快照
+## 7. 实测快照
 
-Harness：failed-types two-each（自然结构基线）+ 单题 D（LLM 强参考后）
+### 7.1 v20261128.2 历史基线（Writer + 强参考架构，**不是 v4**）
+
+Harness：failed-types two-each（自然结构基线）+ 单题 D（当时 LLM 强参考后）
 
 | Family | 结果 |
 |--------|------|
@@ -198,11 +206,16 @@ Harness：failed-types two-each（自然结构基线）+ 单题 D（LLM 强参�
 | answer / thought | B |
 | LLM probe | leading **B**（B=1.0，D=0.0） |
 | `set_folded` | true（已放行） |
-| 结论 | 强参考跟的是 probe=B；错在 **LLM 判定本身**，不是 Writer 翻盘 |
+| 当时结论 | 强参考跟的是 probe=B；错在 **LLM 判定本身**，不是 Writer 翻盘 |
+
+### 7.2 v20261128.4
+
+重放命令：`python tools/run_failed_types_two_each.py --out output/failed-types-two-each-v4-20261130`。
+结果以运行目录内 `summary.json` 为准（本地 `output/` 不入库）；v2 的 7/8 不能直接当 v4 成绩。
 
 ---
 
-## 8. 本题为何错：choice gold D → 答 B
+## 8. 本题为何错（v20261128.2 历史诊断）：choice gold D → 答 B
 
 Item：`66f2e0bc821e116aacb2bf37`  
 Gold：**D**（Ginsburg 不支持「仅对女性的产假」叙事）  
@@ -214,7 +227,7 @@ Gold：**D**（Ginsburg 不支持「仅对女性的产假」叙事）
 - 不是 label lock：`winner_label` 只作路径身份。
 - 不是写池没进 Ginsburg：路径 indexes 含 Ginsburg 半边（约 45–95）及 D 成员（43）。
 - 不是「无胜者却硬答」：B/D 同强度 → **集合折成一信号并放行**（设计如此）。
-- 不是 Writer 翻盘强参考：probe leading = B，与 thought/answer 一致。
+- 当时不是 Writer 翻盘强参考：probe leading = B，与 thought/answer 一致（该架构已在 v4 取消）。
 
 ### 8.2 结构侧（为何折集合）
 
@@ -225,8 +238,8 @@ Gold：**D**（Ginsburg 不支持「仅对女性的产假」叙事）
 
 同模块 → 无唯一结构最大 → `set_folded` 路径（不发明字母）。
 
-### 8.3 当前设计行为（已实现）
+### 8.3 当时设计行为（v20261128.2，已被 v4 取代）
 
 1. 无唯一结构最大 → 集合折成一个路径信号 → **放行**（有成员）。
-2. LLM probe 判定做完 → **强参考**；本跑 probe=B → 放出 B。
-3. 残差：bound 模型在本题上的选项判定为 B，与 gold D 不一致。
+2. LLM probe 判定做完 → 当时为**强参考**；该跑 probe=B → 放出 B。
+3. 残差：bound 模型在本题上的选项判定为 B，与 gold D 不一致。v4 把 LLM 降为信号并取消 Writer，需以 7.2 重放为准。

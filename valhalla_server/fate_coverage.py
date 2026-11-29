@@ -7,9 +7,7 @@ import re
 
 from valhalla_server.choice_signals import (
     collect_official_signals,
-    infer_choice_options,
     joint_signal_strengthen_enabled,
-    run_choice_probe,
 )
 from valhalla_server.fuzzy_signals import analyze_fuzzy_signals
 from valhalla_server.evidence_completion import candidate_pool, native_responses
@@ -317,26 +315,19 @@ def _check_facet(index, question, row, session, corpus, facets, context, prepare
 
 
 def _joint_includes_for_verify(question, corpus, row):
-    """Nominate verify-pool lines: Valhalla signal channels + fuzzy complements.
+    """Nominate verify-pool lines from Fate/boost signals (no LLM process here).
 
-    Uses the same write-pool nominator (probe ∪ sequence ∪ selection members ∪
-    module signals) so facet check sees every structural module in one pool.
-    Fuzzy complements remain check-only; they do not loosen verification.
+    LLM selection process runs once later on the ask path (sequential). Verify
+    only signalizes Fate boost / line / selection field so pool nomination and
+    facet check share one system without a second probe entry.
     """
     from valhalla_server.pool_nomination import nominate_write_pool_indexes
 
     scores = native_responses(row or {}, corpus)
-    options = infer_choice_options(question, corpus)
-    probe = None
     strengthen = joint_signal_strengthen_enabled()
-    if strengthen:
-        try:
-            from valhalla_server.model_binding import complete as bound_complete
-            probe = run_choice_probe(question, options, corpus, scores, complete=bound_complete)
-        except (HTTPException, OSError, RuntimeError, ValueError, KeyError, TypeError):
-            probe = {"ok": False, "error": "choice_probe_unavailable"}
+    # Sequential: no run_choice_probe here — ask owns the single LLM process.
     signals = collect_official_signals(
-        question=question, corpus=corpus, responses=scores, thought=None, llm_probe=probe,
+        question=question, corpus=corpus, responses=scores, thought=None, llm_probe=None,
     )
     fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
     extra = []
@@ -360,7 +351,7 @@ def _joint_includes_for_verify(question, corpus, row):
         "is_choice": bool(signals.get("is_choice")),
         "options": list((signals.get("options") or {}).get("options") or []),
         "scheme": (signals.get("options") or {}).get("scheme"),
-        "llm_probe": signals.get("llm_probe"),
+        "llm_probe": None,
         "line_signals": list(signals.get("line_signals") or [])[:16],
         "pool_nomination": [
             {"index": item[0], "method": item[1]}
@@ -373,8 +364,9 @@ def _joint_includes_for_verify(question, corpus, row):
             "joint_candidate": fuzzy.get("joint_candidate"),
             "complement_indexes": list(fuzzy.get("complement_indexes") or []),
         },
+        "signal_pipeline": "verify_boost_then_ask_llm",
     }
-    return includes or None, compact, probe
+    return includes or None, compact, None
 
 
 def verify(question, facets, corpus, probe, prepare_reverse, include_indexes=None):
