@@ -15,6 +15,7 @@ import json
 import math
 import os
 import platform
+import re
 import signal
 import subprocess
 import sys
@@ -158,16 +159,36 @@ class Runtime:
         return str(choice["message"]["content"])
 
 
+# The experimental boost arm needs the historical lexical helpers that were
+# removed from the deprecated valhalla_server.hybrid module. Keep them local to
+# the harness so the deprecated production module stays clean.
+_BOOST_TOKEN = re.compile(r"[a-z0-9][a-z0-9\-]*")
+_BOOST_STOP = {
+    "what", "is", "the", "a", "an", "of", "in", "on", "for", "to", "and",
+    "who", "when", "where", "which", "how", "many", "does", "did", "was",
+    "were", "are", "it", "its", "project", "first",
+}
+
+
+def _boost_tokens(text: str) -> list[str]:
+    out = []
+    for tok in _BOOST_TOKEN.findall((text or "").lower()):
+        if tok in ("led", "leads", "leading"):
+            tok = "lead"
+        elif len(tok) > 4 and tok.endswith("s"):
+            tok = tok[:-1]
+        out.append(tok)
+    return out
+
+
 def load_boost():
     """Use existing experimental operators without running its global 100k corpus."""
-    from valhalla_server import hybrid
     source = ROOT / "tests/run_boost_adapt.py"
     names = {"track", "entities", "aggregate", "_stem", "gather3", "_ENT", "_PROJ", "_INTENT"}
     tree = ast.parse(source.read_text(encoding="utf-8-sig"))
     nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in names) or
              (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets))]
-    import re
-    ns = {"re": re, "math": math, "_tokens": hybrid._tokens, "_STOP": hybrid._STOP}
+    ns = {"re": re, "math": math, "_tokens": _boost_tokens, "_STOP": _BOOST_STOP}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), ns)
     return ns
 

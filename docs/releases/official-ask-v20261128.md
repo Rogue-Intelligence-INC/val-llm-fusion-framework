@@ -20,9 +20,10 @@
 历史会话中的 **8/8** 依赖已删除的连接 hack，**不可**当作当前成绩。
 
 > **v4 注意**：上表是 v20261128.2（Writer + LLM 强参考）的成绩，不是 v20261128.4。
-> v4 已取消 Writer emitter、LLM 只做 process 信号；重放命令
-> `python tools/run_failed_types_two_each.py --out output/failed-types-two-each-v4-20261130`，
-> 结果以该目录 `summary.json` 为准（`output/` 不入库）。
+> v4 已取消 Writer emitter、LLM 只做 process 信号；2026-11-30 实跑为 **6/8**
+> （niah/cwe/vt 各 2/2，choice 0/2），严格验证 pilot `COMPLETE / VALID`、142/142、0 error。
+> 详见 [`official-ask-v20261128-v4-verification.md`](official-ask-v20261128-v4-verification.md)；
+> 不要宣称 v4 已复现 7/8。
 
 ---
 

@@ -38,7 +38,9 @@ python tools/run_one_choice_item.py 66f2e0bc821e116aacb2bf37 output/one-choice-v
 # v2 历史命令：output/failed-types-two-each-*，仅作对照
 ```
 
-> 7/8 是 v20261128.2 历史基线；v4 需以上面命令的本次运行为准。
+> 7/8 是 v20261128.2 历史基线；v4 2026-11-30 实跑 **6/8**（choice 0/2，其余各 2/2），
+> 严格验证 pilot `COMPLETE / VALID`、142/142、0 error。
+> 详见 [`official-ask-v20261128-v4-verification.md`](official-ask-v20261128-v4-verification.md)。
 
 ## 提交
 

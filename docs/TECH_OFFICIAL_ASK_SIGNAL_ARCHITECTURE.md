@@ -208,10 +208,15 @@ Harness：failed-types two-each（自然结构基线）+ 单题 D（当时 LLM �
 | `set_folded` | true（已放行） |
 | 当时结论 | 强参考跟的是 probe=B；错在 **LLM 判定本身**，不是 Writer 翻盘 |
 
-### 7.2 v20261128.4
+### 7.2 v20261128.4（2026-11-30 实跑）
 
-重放命令：`python tools/run_failed_types_two_each.py --out output/failed-types-two-each-v4-20261130`。
-结果以运行目录内 `summary.json` 为准（本地 `output/` 不入库）；v2 的 7/8 不能直接当 v4 成绩。
+重放：`niah 2/2`、`cwe 2/2`、`vt 2/2`、`longbench_choice 0/2`（C→A、D→B）→ **6/8**，98 次调用、0 error。
+单题 D 复跑一致（answer B、thought B）。严格验证 pilot：`COMPLETE / VALID`、142/142、0 error；
+synthetic holdout 的 fate 臂 auto_correct 7/20、answered risk 0.615（rag/boost 均 20/20）。
+
+完整命令、上下文要求、逐项证据与结论边界见
+[`docs/releases/official-ask-v20261128-v4-verification.md`](releases/official-ask-v20261128-v4-verification.md)。
+v2 的 7/8 是历史基线，不能当 v4 成绩。
 
 ---
 
