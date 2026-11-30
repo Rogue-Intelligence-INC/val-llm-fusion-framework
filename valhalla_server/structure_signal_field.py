@@ -372,7 +372,8 @@ def _structure_group_indexes(query: str, corpus) -> list[int]:
     return out
 
 
-def _paged_assign(query: str, corpus, *, sidecar: dict[str, Any] | None):
+def _paged_assign(query: str, corpus, *, pairs: list[tuple[str, str]],
+                  sidecar: dict[str, Any] | None):
     """Assign only gravity-nominated units, keeping the unloaded text off-prompt."""
     from valhalla_server import fate_coverage, signal_store
 
@@ -393,7 +394,6 @@ def _paged_assign(query: str, corpus, *, sidecar: dict[str, Any] | None):
             query, corpus, units,
             window_kind="token" if _paging_enabled() else "chars",
         )
-    pairs = re.findall(r"(?m)^([A-D])\.\s*(.+)$", query or "")
     exact_indexes = fate_coverage.exact_identifier_source_indexes(query, corpus)
     group_indexes = _structure_group_indexes(query, corpus)
     scores: dict[int, float] = {}
@@ -541,12 +541,12 @@ def _read_field_answer(query: str, signal: dict[str, Any]) -> tuple[dict[str, An
     }, entry
 
 
-def _assign_choice_options(query: str, field: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _assign_choice_options(query: str, pairs: list[tuple[str, str]],
+                           field: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Id-bound interaction assigning comparative support to option labels."""
     from valhalla_server import field_retrieval
     from valhalla_server.bound_fate import _extract_json
 
-    pairs = re.findall(r"(?m)^([A-D])\.\s*(.+)$", query or "")
     pairs = sorted(
         pairs,
         key=lambda pair: hashlib.sha256(
@@ -849,88 +849,111 @@ def compute(question: str, corpus, *, responses: dict[int, float] | None = None,
     return field
 
 
-def _apply_natural_constraint(query: str, field: dict[str, Any]) -> dict[str, Any]:
-    """Let the field form its own readout constraint from score + retrieval.
+def _apply_natural_constraint(field: dict[str, Any], *, anchor: str = "",
+                              query_echo: str = "") -> dict[str, Any]:
+    """Let the assigned Fate field form its own readout constraint.
 
-    There is no answer-window search here. The field first assigns a score to
-    every id, then a rank prior from signal/id/multi retrieval is folded into
-    each id's energy. The resulting attractor is the only window the reader is
-    allowed to use.
+    Energy is the Fate score only: no lexical rank prior, no anchor bonus and
+    no answer-window search. A rare entity named by the question is a structural
+    connection, not energy: only units carrying it (excluding an echoed question)
+    are eligible to win. Retrieval, anchors and contrast otherwise remain
+    evidence-selection channels and never enter this collapse.
     """
-    from valhalla_server import field_retrieval
-
+    query_echo = (query_echo or "").strip().casefold().rstrip("?")
     signals = list(field.get("signals") or [])
     if not signals:
         return field
-    ordering = field_retrieval.retrieve_answer_signals(query, field, limit=len(signals))
-    rank_by_id: dict[Any, int] = {}
-    for rank, row in enumerate(ordering):
-        uid = row.get("id")
-        if uid not in rank_by_id:
-            rank_by_id[uid] = rank
-    # The exact identifier is the field's own connection, not a post-hoc answer
-    # search. Only the longest rare anchor is structural; common words would
-    # turn every prose window into a hit.
-    anchors = _anchor_terms(query)
-    anchor = anchors[0] if anchors else ""
-    query_echo = (query or "").strip().casefold().rstrip("?")
-
-    def is_query_echo(text: str) -> bool:
-        lowered = (text or "").strip().casefold().rstrip("?")
-        return bool(query_echo and (
-            lowered == query_echo
-            or (query_echo in lowered and len(lowered) <= len(query_echo) + 80)
-        ))
-
     for signal in signals:
-        rank = rank_by_id.get(signal.get("id"), len(signals))
-        prior = 1.0 * math.exp(-rank / 2.0)
-        text = signal.get("text") or ""
-        anchor_hit = bool(anchor and anchor in text.casefold() and not is_query_echo(text))
-        anchor_bonus = 2.0 if anchor_hit else 0.0
-        signal["retrieval_rank"] = rank
-        signal["anchor"] = anchor if anchor_hit else None
-        signal["constraint_prior"] = round(prior + anchor_bonus, 4)
-        signal["energy"] = round(float(signal.get("score") or 0.0) + prior + anchor_bonus, 4)
-    signals.sort(key=lambda row: (-row.get("energy", 0.0), -row.get("score", 0.0), row.get("id", 0)))
-    total = sum(row.get("energy", 0.0) for row in signals)
-    for row in signals:
+        signal["energy"] = round(float(signal.get("score") or 0.0), 4)
+    ordered = sorted(signals, key=lambda row: (-row.get("energy", 0.0), row.get("id", 0)))
+    pool = ordered
+    if anchor:
+        def is_echo(text: str) -> bool:
+            lowered = (text or "").strip().casefold().rstrip("?")
+            return bool(query_echo and (
+                lowered == query_echo
+                or (query_echo in lowered and len(lowered) <= len(query_echo) + 80)
+            ))
+
+        connected = [
+            row for row in ordered
+            if anchor in (row.get("text") or "").casefold() and not is_echo(row.get("text") or "")
+        ]
+        if connected:
+            chosen = {row.get("id") for row in connected}
+            pool = [row for row in ordered if row.get("id") in chosen]
+            ordered = pool + [row for row in ordered if row.get("id") not in chosen]
+    total = sum(row.get("energy", 0.0) for row in ordered)
+    for row in ordered:
         row["mass"] = round(row.get("energy", 0.0) / total, 4) if total > 0 else 0.0
-    top = signals[0].get("energy", 0.0)
-    runner = signals[1].get("energy", 0.0) if len(signals) > 1 else 0.0
-    gap = round(top - runner, 4)
-    ratio = round(top / runner, 4) if runner > 0 else 0.0
+    winner = pool[0]
+    runner = pool[1] if len(pool) > 1 else None
+    top = float(winner.get("energy", 0.0))
+    runner_energy = float(runner.get("energy", 0.0)) if runner else 0.0
+    gap = round(top - runner_energy, 4)
+    ratio = round(top / runner_energy, 4) if runner_energy > 0 else 0.0
     entropy = 0.0
-    if total > 0 and len(signals) > 1:
-        for row in signals:
+    if total > 0 and len(pool) > 1:
+        for row in pool:
             p = row.get("energy", 0.0) / total
             if p > 0:
                 entropy -= p * math.log(p, 2)
-        entropy = round(entropy / math.log(len(signals), 2), 4)
-    field["signals"] = signals
+        entropy = round(entropy / math.log(len(pool), 2), 4)
+    field["signals"] = ordered
     field["metrics"].update({
         "energy": round(total, 4),
         "top_mass": round(top / total, 4) if total > 0 else 0.0,
-        "runner_up_mass": round(runner / total, 4) if total > 0 else 0.0,
+        "runner_up_mass": round(runner_energy / total, 4) if total > 0 else 0.0,
         "gap": gap,
         "winner_ratio": ratio,
         "entropy": entropy,
-        "winner_id": signals[0].get("id"),
-        "winner_signal_id": signals[0].get("signal_id"),
-        "winner_line_index": signals[0].get("line_index"),
+        "winner_id": winner.get("id"),
+        "winner_signal_id": winner.get("signal_id"),
+        "winner_line_index": winner.get("line_index"),
     })
     field["constraint"] = {
-        "source": "field_score_plus_signal_retrieval_plus_exact_identifier",
+        "source": "field_score",
         "anchor": anchor,
-        "winner_id": signals[0].get("id"),
-        "winner_signal_id": signals[0].get("signal_id"),
-        "winner_line_index": signals[0].get("line_index"),
-        "energy": signals[0].get("energy"),
+        "eligible_ids": [row.get("id") for row in pool],
+        "winner_id": winner.get("id"),
+        "winner_signal_id": winner.get("signal_id"),
+        "winner_line_index": winner.get("line_index"),
+        "energy": winner.get("energy"),
         "gap": gap,
-        "retrieval_rank": signals[0].get("retrieval_rank"),
-        "anchor_hit": bool(signals[0].get("anchor")),
     }
     return field
+
+
+def _field_readout(field: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """One grounded readout rule: strict positive field dominance.
+
+    No question-phrase route and no fixed energy interval are involved. A tie
+    or a non-positive winner abstains; the reader may only use the winner.
+    """
+    constraint = field.get("constraint") or {}
+    eligible_ids = constraint.get("eligible_ids")
+    ranked = field.get("signals") or []
+    if eligible_ids:
+        wanted = set(eligible_ids)
+        ranked = [row for row in ranked if row.get("id") in wanted]
+    winner = ranked[0] if ranked else None
+    runner = ranked[1] if len(ranked) > 1 else None
+    winner_energy = float(winner.get("energy") or 0.0) if winner else 0.0
+    runner_energy = float(runner.get("energy") or 0.0) if runner else 0.0
+    dominated = (
+        winner is not None
+        and winner_energy > 0.0
+        and winner_energy > runner_energy
+        and float(constraint.get("gap") or 0.0) > 0.0
+    )
+    if dominated:
+        return winner, {}
+    return None, {
+        "ok": False,
+        "reason": "no_strict_field_dominance",
+        "constraint": constraint,
+        "energy_gap": round(winner_energy - runner_energy, 4),
+    }
 
 
 def assign_and_compute(question: str, corpus, *, cache: dict | None = None,
@@ -947,6 +970,9 @@ def assign_and_compute(question: str, corpus, *, cache: dict | None = None,
     if not (status(optional=True) or {}).get("bound"):
         return {}, {}
     query = effective_query(question, corpus)
+    from valhalla_server import choice_signals
+
+    pairs = choice_signals.parse_marked_options(query)
     paging_enabled = _paging_enabled()
     key = hashlib.sha256(
         json.dumps([question or "", query, corpus, paging_enabled], ensure_ascii=False).encode()
@@ -964,7 +990,7 @@ def assign_and_compute(question: str, corpus, *, cache: dict | None = None,
     traces: list[dict[str, Any]] = []
     if paging_enabled:
         try:
-            paging = _paged_assign(query, corpus, sidecar=sidecar)
+            paging = _paged_assign(query, corpus, pairs=pairs, sidecar=sidecar)
         except Exception as exc:  # noqa: BLE001 - fall back to the full read
             paging = None
             traces = [{
@@ -1032,22 +1058,16 @@ def assign_and_compute(question: str, corpus, *, cache: dict | None = None,
             "fallback": True,
         }
     field["outer_question"] = question
-    choice = bool(re.search(r"(?m)^[A-D]\.\s", query or ""))
-    single_value = query.casefold().startswith("what is ") and "?" in query
+    choice = bool(pairs)
     if not choice:
-        _apply_natural_constraint(query, field)
-        ranked = field.get("signals") or []
-        winner = ranked[0] if ranked else None
-        runner = ranked[1] if len(ranked) > 1 else None
-        energy_gap = float(winner.get("energy", 0.0)) - float(runner.get("energy", 0.0)) if winner and runner else 0.0
-        constraint = field.get("constraint") or {}
-        if (
-            single_value
-            and winner
-            and float(winner.get("energy") or 0.0) >= 1.5
-            and energy_gap >= 0.2
-            and float(constraint.get("gap") or 0.0) >= 0.2
-        ):
+        anchors = _anchor_terms(query)
+        _apply_natural_constraint(
+            field,
+            anchor=anchors[0] if anchors else "",
+            query_echo=(query or "").strip().casefold().rstrip("?"),
+        )
+        winner, abstain = _field_readout(field)
+        if winner is not None:
             try:
                 assignment, entry = _read_field_answer(query, winner)
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
@@ -1062,14 +1082,11 @@ def assign_and_compute(question: str, corpus, *, cache: dict | None = None,
             field["answer_assignment"] = {}
             field.setdefault("probe_calls", []).append({
                 "purpose": ANSWER_READ_POLICY,
-                "ok": False,
-                "reason": "no_dominant_field_constraint",
-                "constraint": constraint,
-                "energy_gap": round(energy_gap, 4),
+                **abstain,
             })
     if choice:
         try:
-            assignment, entries = _assign_choice_options(query, field)
+            assignment, entries = _assign_choice_options(query, pairs, field)
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
             assignment, entries = {}, [{
                 "purpose": "fate_structure_choice_assign",

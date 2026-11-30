@@ -14,8 +14,7 @@ class NaturalStructureChainTests(unittest.TestCase):
                 {"purpose": "fate_structure_answer_read", "ok": True},
             ],
             "constraint": {
-                "source": "field_score_plus_signal_retrieval_plus_exact_identifier",
-                "anchor": "north-24",
+                "source": "field_score",
                 "winner_id": 0,
                 "gap": 0.6,
             },

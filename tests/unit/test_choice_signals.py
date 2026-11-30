@@ -776,22 +776,22 @@ class FieldNativeContrastTests(unittest.TestCase):
         self.assertEqual(report["scores"]["D"], 0.0)
         self.assertEqual(len(report["basins"]["C"]["windows"]), 1)
 
-    def test_synonym_and_close_terms_are_fuzzy_anchors(self):
+    def test_close_field_terms_and_exact_tokens_are_anchors(self):
         from valhalla_server import field_retrieval
 
         field = self._field(
             "the lake is not the case for this group.",
-            "freezing instead of thawing was observed on the shore.",
+            "algorithm instead of thawing was observed on the shore.",
         )
         pairs = [
-            ("A", "The lake is frozen in winter."),
+            ("A", "The lake uses algorithms in winter."),
             ("B", "The river stays warm all year."),
         ]
         report = field_retrieval.contrast_field(field, pairs)
         self.assertGreater(report["scores"]["A"], 0.0)
         self.assertEqual(report["scores"]["B"], 0.0)
         anchors = {anchor for window in report["basins"]["A"]["windows"] for anchor in window["anchors"]}
-        self.assertTrue({"lake", "freezing"} & anchors)
+        self.assertTrue({"lake", "algorithms"} & anchors)
 
     def test_short_number_units_form_exclusive_anchors(self):
         from valhalla_server import field_retrieval

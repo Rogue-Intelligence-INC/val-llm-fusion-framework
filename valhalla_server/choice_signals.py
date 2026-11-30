@@ -112,6 +112,17 @@ _LEADING_PREFIXES = (
     r"(?:i\s+(?:choose|select|pick)|therefore|thus|so)\s*",
 )
 
+# The structure field consumes only explicitly marked A-D lines. This is a
+# pure input-format parser: it never scores a label or forms a field prior.
+# The generalized option channels below remain evidence signals for callers
+# that need other schemes.
+_STRUCTURE_OPTION_LINE = re.compile(r"(?m)^([A-D])\.\s*(.+)$")
+
+
+def parse_marked_options(query: str) -> list[tuple[str, str]]:
+    """Return explicit A-D option lines as ``(label, body)`` pairs."""
+    return _STRUCTURE_OPTION_LINE.findall(query or "")
+
 
 def joint_signal_strengthen_enabled() -> bool:
     value = os.environ.get(JOINT_STRENGTHEN_ENV, "")

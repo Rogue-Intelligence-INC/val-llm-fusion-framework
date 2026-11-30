@@ -23,7 +23,7 @@
    - `choice_signals.collect_official_signals()` 把判别后的 `field_scores` 用于成场，`fate_scores` 只保留原始记录。
 
 2. **窄 negation → 模糊锚点 + 场重力 basin**
-   - `field_retrieval.contrast_field()` 用选项独占词、同义词（`_SYNONYMS`）和相近词（`SequenceMatcher`，0.82）做锚点。
+   - `field_retrieval.contrast_field()` 用选项独占词和相近词（`SequenceMatcher`，0.82）做锚点；手写 `_SYNONYMS` 已在后续清理中删除。
    - 真值否定为强窗口，其他对比/否定形式为弱窗口；单窗口不成场。
    - 同一选项需 **≥2 条互补窗口**（不同 marker、不同 signal id、不同 anchor）形成 attractor basin；权重来自字段 idf 与 signal score，无 fixed bonus。
    - 若官方 fuzzy 场 `domination_averted` 且 joint option 指向该选项，单条强窗口可成场。
@@ -70,8 +70,9 @@ Two randomly sampled choice items in the replay (`66ee4287821e116aacb21258`,
    `field_scores` form the field; raw `fate_scores` remain diagnostic only.
 
 2. **Narrow negation → fuzzy anchors + field-gravity basin.** Anchors come
-   from option-exclusive tokens, generic synonyms, and close field terms
-   (`SequenceMatcher`, 0.82). Truth negation is a strong window; other
+   from option-exclusive tokens and close field terms (`SequenceMatcher`,
+   0.82); the hand-written synonym dictionary was removed in the later cleanup.
+   Truth negation is a strong window; other
    contrast/negation forms are weak. A single window is insufficient: two
    complementary windows (distinct marker, signal id and anchor) form an
    attractor basin. Weights come from field idf and signal score — no fixed
@@ -123,7 +124,8 @@ abstain しました。
    判別後の `field_scores` だけで、生の `fate_scores` は診断用です。
 
 2. **狭い否定 → あいまいアンカー＋場重力 basin。** アンカーは選択肢固有
-   トークン、一般同義語、類似語（`SequenceMatcher`, 0.82）から取ります。
+   トークンと類似語（`SequenceMatcher`, 0.82）から取ります。手書き同義語辞書は
+   その後の清理で削除しました。
    真偽否定を強いウィンドウ、その他の対比・否定を弱いウィンドウとし、
    単一ウィンドウでは場を作りません。異なる marker・signal id・anchor
    を持つ **2 つ以上の相補ウィンドウ** が attractor basin を形成します。

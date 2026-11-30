@@ -13,8 +13,12 @@ It also exposes field-native contrast evidence for option formation. A single
 negation window is weak evidence; two complementary windows (distinct marker,
 distinct signal and distinct anchor) form an option attractor basin, exactly as
 fuzzy complement indexes form a basin on the official Fate path. Anchor terms
-match option-exclusive tokens, their synonyms, and close field terms. The caller
-still decides the final value with a bound-model interaction.
+match option-exclusive exact tokens and close field terms; there is no manual
+synonym lexicon. The caller still decides the final value with a bound-model
+interaction.
+
+Option parsing is a pure input-format concern. ``parse_options`` is the single
+shared parser; it never scores a label or forms a field prior.
 """
 from __future__ import annotations
 
@@ -32,31 +36,6 @@ _STOPWORDS = frozenset({
     "which", "with", "words", "would", "your",
 })
 
-# Generic paraphrases, not answer-specific aliases. They let the signal
-# retriever match a claim such as "women alone" to "women only".
-_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "alone": ("only", "solely", "just"),
-    "only": ("alone", "solely", "just"),
-    "maternity": ("pregnancy", "maternal", "pregnant"),
-    "pregnancy": ("maternity", "maternal", "pregnant"),
-    "provide": ("offer", "available", "give"),
-    "providing": ("offer", "offering", "available", "provide"),
-    "support": ("advocate", "favor", "endorse", "back"),
-    "not": ("no", "against", "avoid"),
-    "freeze": ("freezing", "frozen"),
-    "frozen": ("freeze", "freezing"),
-    "legal": ("law", "laws", "legislation"),
-    "law": ("legal", "laws", "legislation"),
-    "moral": ("ethics", "ethical"),
-    "ethical": ("ethics", "moral"),
-    "discrimination": ("discriminatory", "sexism", "unequal"),
-    "discriminated": ("discrimination", "sexism", "unequal"),
-    "leave": ("leave", "leaves"),
-}
-
-_CONTRAST = ("rather than", "instead of", "whereas", "unlike", "not only",
-             "no longer", "does not", "do not", "cannot", "prohibited",
-             "allowed", "available for all")
 # Contradiction cues are graded, not a fixed lexicon gate: truth negation is a
 # strong window, other contrast/negation forms are weaker windows. A window only
 # becomes an option attractor when the field also supplies option anchors, and
@@ -74,7 +53,7 @@ _SOFT_ANCHOR_RATIO = 0.82
 _COMPLEMENT_OVERLAP = 0.75
 _WINDOW_LIMIT = 8
 # Function words can be "exclusive" to one option purely by chance. They carry
-# no claim identity and must not become anchors, even through synonym expansion.
+# no claim identity and must not become anchors, even as close field terms.
 # Short option identities need a compound anchor rather than a bare digit:
 # "3 years later" -> "3years", "1243" -> "1243". Bare line numbers stay out.
 _UNIT_NUMERIC = re.compile(
@@ -104,6 +83,13 @@ def enabled() -> bool:
     return feature_flags.enabled("VALHALLA_FIELD_RETRIEVAL")
 
 
+def parse_options(query: str) -> list[tuple[str, str]]:
+    """Single-source view of the structure field's option-line parser."""
+    from valhalla_server.choice_signals import parse_marked_options
+
+    return parse_marked_options(query)
+
+
 def _tokens(text: str) -> set[str]:
     low = (text or "").casefold()
     tokens = {
@@ -121,12 +107,8 @@ def _tokens(text: str) -> set[str]:
 
 
 def _expanded_terms(text: str) -> dict[str, float]:
-    terms: dict[str, float] = {}
-    for token in _tokens(text):
-        terms[token] = max(terms.get(token, 0.0), 1.0)
-        for synonym in _SYNONYMS.get(token, ()):
-            terms[synonym] = max(terms.get(synonym, 0.0), 0.65)
-    return terms
+    """Exact token view; close field terms are handled by `_anchor_mass` only."""
+    return {token: 1.0 for token in _tokens(text)}
 
 
 def _sentences(field: dict[str, Any]) -> list[dict[str, Any]]:
@@ -177,7 +159,7 @@ def _rrf(rankings: list[tuple[list[int], float]]) -> dict[int, float]:
 
 
 def _anchor_terms(pairs: list[tuple[str, str]]) -> dict[str, dict[str, float]]:
-    """Option-exclusive terms, including generic synonyms from the field retriever."""
+    """Option-exclusive exact tokens; no hand-written synonym aliases."""
     expanded = {
         label: {
             term: weight for term, weight in _expanded_terms(body).items()
@@ -211,7 +193,7 @@ def _cue(text: str) -> tuple[float, str | None]:
 
 def _anchor_mass(row_tokens: set[str], anchors: dict[str, float],
                  idf: dict[str, float]) -> tuple[float, set[str]]:
-    """Exact, synonymous and close field terms all contribute anchor mass."""
+    """Exact option tokens and field-native close terms contribute anchor mass."""
     matched: set[str] = set()
     mass = 0.0
     for term, weight in anchors.items():
@@ -228,10 +210,7 @@ def _anchor_mass(row_tokens: set[str], anchors: dict[str, float],
         ):
             if token not in anchors:
                 continue
-        if len(token) < 5 or token in anchors or any(
-            len(term) >= 5 and SequenceMatcher(None, token, term).ratio() >= _SOFT_ANCHOR_RATIO
-            for term in anchors
-        ):
+        if len(token) < 5 or token in anchors:
             continue
         near = max(
             (term for term in anchors if len(term) >= 5),
@@ -361,9 +340,6 @@ def _query_ranking(rows: list[dict[str, Any]], query: str,
     for idx, row in enumerate(rows):
         hits = sorted(term for term in terms if term in row["tokens"])
         score = sum(idf.get(term, 1.0) * terms[term] for term in hits)
-        lowered = row["text"].casefold()
-        if hits and any(marker in lowered for marker in _CONTRAST):
-            score += 1.5
         score += 0.35 * row["score"]
         scores[idx] = score
         hits_by_row[idx] = hits

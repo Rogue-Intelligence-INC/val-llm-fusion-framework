@@ -58,7 +58,7 @@
   loaded units、未加载 unit 不成 winner、同会话复用、多问题缓存保留、分页失败回退
   全量读取、默认全量读取不变、sidecar 参数转发。
 
-- **同模型端到端对照**（qwen2.5-0.5b，18083，40960 context，10 题 = 6 choice + 4 RULER，
+- **同模型端到端对照**（qwen2.5-0.5b，18083，启动参数 `-c 40960`、服务端报告 `n_ctx=32768`，10 题 = 6 choice + 4 RULER，
   `VALHALLA_SKIP_FATE_PROBE=1`）：
   - 关闭分页 `output/dynamic-paging-off-final-20261130`：**4/10**（choice 1/6、RULER 3/4），
     392 calls，prompt tokens 2,026,940，`error_calls=0`。
@@ -148,7 +148,8 @@ carry field gravity.
   legacy migration, opt-in loads only scored units, unloaded units cannot win,
   second-turn reuse, multi-question cache retention, paging failure falls back to
   the full read, unchanged default full read, sidecar argument forwarding.
-- **Same-model end-to-end comparison** (qwen2.5-0.5b on port 18083, 40960 context,
+- **Same-model end-to-end comparison** (qwen2.5-0.5b on port 18083, launched with
+  `-c 40960` but reporting `n_ctx=32768`,
   10 items = 6 choice + 4 RULER, `VALHALLA_SKIP_FATE_PROBE=1`):
   - paging off `output/dynamic-paging-off-final-20261130`: **4/10** (choice 1/6,
     RULER 3/4), 392 calls, 2,026,940 prompt tokens, `error_calls=0`.
@@ -237,7 +238,7 @@ carry field gravity.
   再利用、複数質問のキャッシュ保持、ページング失敗時の全量読み込みフォールバック、
   既定の全量読み込み不変、sidecar 引数転送。
 
-- **同一モデルの End-to-End 対照**（qwen2.5-0.5b、18083、40960 context、10 問 =
+- **同一モデルの End-to-End 対照**（qwen2.5-0.5b、18083、起動引数 `-c 40960`・サーバ報告 `n_ctx=32768`、10 問 =
   choice 6 + RULER 4、`VALHALLA_SKIP_FATE_PROBE=1`）：
   - ページング off `output/dynamic-paging-off-final-20261130`：**4/10**（choice 1/6、
     RULER 3/4）、392 calls、prompt tokens 2,026,940、`error_calls=0`。
