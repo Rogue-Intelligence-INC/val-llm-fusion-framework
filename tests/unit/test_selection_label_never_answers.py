@@ -116,8 +116,8 @@ class SelectionOptionSignalAnswersTests(unittest.TestCase):
         self.assertTrue(answer.startswith("C"))
         self.assertIn("basic terms", answer.casefold())
         wfa = release.get("winner_fate_answer") or {}
-        # LLM process content resolves the option; field label is not a lock.
-        self.assertEqual(wfa.get("method"), "selection_option_content_match")
+        # Structured field label resolves the option id; content only supplements.
+        self.assertEqual(wfa.get("method"), "selection_option_field_rating")
         self.assertTrue(wfa.get("selection_option_supplemented"))
         self.assertEqual(wfa.get("writer_status"), "cancelled")
 

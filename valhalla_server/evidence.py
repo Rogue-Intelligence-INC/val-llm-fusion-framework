@@ -52,6 +52,22 @@ def _require_binding():
     model_binding.current()
 
 
+def _structure_option_scores(row) -> dict[str, float] | None:
+    """Option values assigned on the Fate structure id field, if available."""
+    if not isinstance(row, dict):
+        return None
+    field = row.get("structure_signal_field")
+    if not isinstance(field, dict):
+        return None
+    assignment = field.get("option_assignment")
+    if not isinstance(assignment, dict):
+        return None
+    scores = assignment.get("scores")
+    if not isinstance(scores, dict) or not scores:
+        return None
+    return {str(label): float(value) for label, value in scores.items()}
+
+
 def workspace_key(tenant: str, session_id: str, model: str) -> SessionKey:
     # Slash is reserved here. No corresponding model can be materialized by the gateway.
     return SessionKey(tenant, session_id, "evidence/" + model)
@@ -389,11 +405,14 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
         corpus_size=len(corpus or []),
     )
     if selection_field:
+        # One comparison field for identity: the label comes from the
+        # adjudicated option signal. Prior-flow indexes still lock which
+        # evidence may be cited; they never rename the label.
         flow_indexes = [
             index for index in (flow.get("indexes") or adj.get("judgment_flow_indexes") or [])
             if type(index) is int and 0 <= index < len(corpus or [])
         ] or list(winner_indexes)
-        flow_label = flow.get("label") or adj.get("judgment_flow_label") or winner_label
+        flow_label = winner_label
     else:
         flow_indexes = list(winner_indexes)
         flow_label = winner_label
@@ -502,7 +521,7 @@ def apply_winner_fate_answer(question, corpus, release, multi_strength, organize
 
     if selection_field:
         answer = process_answer
-        if llm_leading and not answer:
+        if llm_leading and not answer and llm_leading == winner_label:
             options = signals.get("options") if isinstance(signals.get("options"), dict) else None
             if not options:
                 options = infer_choice_options(question, corpus)
@@ -617,7 +636,10 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
             feedback_trace["checkpoint_saved"] = internal.store().put_feedback(key, workspace, checkpoint)
         trace["api_feedback"] = feedback_trace
     trace["question"] = question
-    responses = native_responses(saved.get("row") or {}, corpus)
+    saved_row = saved.get("row") or {}
+    if saved_row.get("structure_signal_field"):
+        trace["structure_signal_field"] = saved_row["structure_signal_field"]
+    responses = native_responses(saved_row, corpus)
     # Fate passive answer-set → LLM process (all questions) → signalize. No looks_like / Writer.
     pre = trace.get("pre_verify_joint_signals") or {}
     early_llm_probe = (
@@ -657,12 +679,19 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         llm_thought = sanitize_llm_signal_text(early_llm_probe.get("answer_draft"))
         if not llm_thought and early_llm_probe.get("leading"):
             llm_thought = sanitize_llm_signal_text(early_llm_probe.get("leading"))
+    if not llm_thought and isinstance(saved_row, dict):
+        structure = saved_row.get("structure_signal_field")
+        if isinstance(structure, dict):
+            assignment = structure.get("answer_assignment")
+            if isinstance(assignment, dict) and isinstance(assignment.get("answer"), str):
+                llm_thought = sanitize_llm_signal_text(assignment["answer"])
     early_choice = collect_official_signals(
         question=question,
         corpus=corpus,
         responses=responses,
         thought=llm_thought or None,
         llm_probe=early_llm_probe if isinstance(early_llm_probe, dict) else None,
+        option_fate_scores=_structure_option_scores(saved_row),
     )
     # Field adjudication before the write pool so winner-signal priority is baked in.
     early_multi = compare_multi_strength(
@@ -811,6 +840,7 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         responses=native_responses(saved.get("row") or {}, corpus),
         thought=thought,
         llm_probe=llm_probe if isinstance(llm_probe, dict) else None,
+        option_fate_scores=_structure_option_scores(saved.get("row") or {}),
     )
     fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
     # Weak-but-large-structure: Fate 补齐 after LLM process, then adjudicate.
@@ -861,9 +891,9 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
     if discrete_set:
         late_adj = (multi_strength.get("field_adjudication") or {}) if isinstance(multi_strength, dict) else {}
         flow_label = (
-            (release.get("winner_path") or {}).get("judgment_flow_label")
+            late_adj.get("winner_label")
+            or (release.get("winner_path") or {}).get("judgment_flow_label")
             or late_adj.get("judgment_flow_label")
-            or late_adj.get("winner_label")
         )
         flow_indexes = list(
             (release.get("winner_path") or {}).get("judgment_flow_indexes")
@@ -928,6 +958,7 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
             "llm_probe": signals.get("llm_probe"),
         },
         fuzzy_signals=release.get("fuzzy_signals") or fuzzy,
+        selection_finalize=release.get("selection_finalize"),
     )
     if isinstance(release.get("usage"), dict):
         result["usage"] = release["usage"]

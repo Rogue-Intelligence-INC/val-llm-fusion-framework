@@ -173,7 +173,7 @@ class InferChoiceOptionsTests(unittest.TestCase):
             question=question,
             corpus=corpus,
             thought="A",
-            option_fate_scores={"A": 2.4, "B": 0.3, "C": 0.2},
+            option_fate_scores={"A": 2.4, "B": 0.2, "C": 0.3},
             llm_probe={
                 "ok": True,
                 "is_choice": True,
@@ -276,7 +276,7 @@ class JointSignalTests(unittest.TestCase):
         joint, source = cs.blend_joint_scores(None, 0.9)
         self.assertEqual(source, "llm_only_boost_unavailable")
         joint, source = cs.blend_joint_scores(0.8, 0.6, 0.85)
-        self.assertIn("writer", source)
+        self.assertEqual(source, "llm_and_boost")
         self.assertGreater(joint, 0.6)
 
     def test_boost_option_signals_are_grounded_not_empty(self):

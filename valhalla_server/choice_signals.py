@@ -32,8 +32,6 @@ from typing import Any
 JOINT_STRENGTHEN_ENV = "VALHALLA_TEST_JOINT_SIGNAL_STRENGTHEN"
 JOINT_STRENGTHEN_THRESHOLD = 0.35
 JOINT_STRENGTHEN_INDEX_CAP = 8
-LLM_BLEND = 0.5
-AGREEMENT_BONUS = 0.1
 CHOICE_PROBE_MAX_TOKENS = 512
 CHOICE_PROBE_TIMEOUT = 90.0
 SELECTION_EXPLAIN_MAX_TOKENS = 256
@@ -299,9 +297,11 @@ def resolve_selection_option_signal(
     winner_label: str | None = None,
     llm_ref: str | None = None,
 ) -> tuple[str | None, str | None]:
-    """Which 泛选择 option signal should answer/supplement this item.
+    """Resolve one option id from the same Fate comparison field.
 
-    Writer/content rating first; field/flow label is a fallback metric only.
+    The structured field label is authoritative so that signal id, evidence
+    indexes and the emitted label cannot come from different sources. Text is
+    consulted only when the field supplied no label.
     ``llm_ref`` is ignored — LLM process emits signals, not a judgment lock.
     """
     _ = llm_ref
@@ -309,15 +309,15 @@ def resolve_selection_option_signal(
     labels = {str(item).strip() for item in list(options.get("options") or []) if str(item).strip()}
     if len(labels) < 2:
         return None, None
+    if winner_label is not None and str(winner_label).strip() in labels:
+        return str(winner_label).strip(), "selection_option_field_rating"
     content = (answer or "").strip() or (thought or "").strip()
     matched = match_option_label_from_text(content, options) if content else None
     if matched:
         return matched, "selection_option_content_match"
     letter = leading_option_from_text(content, options) if content else None
     if letter and letter in labels:
-        return letter, "selection_option_writer_rating"
-    if winner_label is not None and str(winner_label).strip() in labels:
-        return str(winner_label).strip(), "selection_option_field_rating"
+        return letter, "selection_option_text_rating"
     return None, None
 
 
@@ -367,20 +367,13 @@ def leading_option_from_text(text: str, options: dict[str, Any]) -> str | None:
     if hits:
         hits.sort(key=lambda item: item[0])
         return hits[-1][1]
-    # Last standalone marked mention of a recognized label.
-    found = []
+    # Bare labels are accepted only as a whole short answer, never inside prose.
+    # This prevents articles such as "a" in "as a result" from becoming option A.
+    stripped = text.strip()
     for label in labels:
-        for match in re.finditer(_standalone_label_regex(label, scheme), text):
-            found.append((match.start(), label))
-    if not found:
-        return None
-    # If several labels appear bare, prefer the last explicit "is (X)" style;
-    # otherwise only accept a unique label.
-    unique = {label for _, label in found}
-    if len(unique) == 1:
-        return found[-1][1]
-    found.sort(key=lambda item: item[0])
-    return found[-1][1]
+        if stripped == str(label).strip():
+            return label
+    return None
 
 
 # Prose that used to appear inside return_schema "examples". Small models copy
@@ -506,38 +499,69 @@ def parse_llm_probe(text: str, options: dict[str, Any] | None = None) -> dict[st
     return result
 
 
+def fate_adaptive_discrimination(
+    scores: dict[str, float] | None,
+    labels: list[str],
+) -> dict[str, Any]:
+    """One Fate-adaptive comparison field — no hand thresholds or bonuses.
+
+    Two degeneracies were observed on real traces: a flat equation (all option
+    strengths equal) and a position-monotonic equation (A>=B>=C>=D, or the
+    reverse), which is an emission-order artifact rather than evidence. Both
+    are rejected as "no discrimination". Accepted distributions are rescaled
+    by their own span, so no fixed constants enter the algebra.
+    """
+    source = scores or {}
+    values = [float(source.get(label) or 0.0) for label in labels]
+    positive = [value for value in values if value > 0]
+    if len(positive) < 2:
+        # No Fate equation to judge: do not veto the remaining measured channels.
+        return {
+            "discriminative": True,
+            "available": False,
+            "reason": "fate_equation_unavailable",
+            "scores": {},
+        }
+    low, high = min(positive), max(positive)
+    if high <= low:
+        return {"discriminative": False, "available": True, "reason": "flat_fate_equation", "scores": {}}
+    descending = all(positive[i] >= positive[i + 1] for i in range(len(positive) - 1))
+    ascending = all(positive[i] <= positive[i + 1] for i in range(len(positive) - 1))
+    if descending or ascending:
+        return {
+            "discriminative": False,
+            "available": True,
+            "reason": "position_monotonic_fate_equation",
+            "scores": {},
+        }
+    span = high - low
+    field = {
+        label: round(max(0.0, float(source.get(label) or 0.0) - low) / span, 4)
+        for label in labels
+    }
+    return {"discriminative": True, "available": True, "reason": "fate_adaptive_span", "scores": field}
+
+
 def blend_joint_scores(
     boost: float | None,
     llm: float | None,
     writer: float | None = None,
 ) -> tuple[float, str]:
-    """Joint strength from complementary metrics. Missing sides are marked, not invented."""
+    """Joint strength from available channels. No writer rating, no fixed bonus."""
+    _ = writer  # Writer rating channel removed; argument kept for call compatibility.
     parts: list[tuple[str, float]] = []
     if boost is not None:
         parts.append(("boost", float(boost)))
     if llm is not None:
         parts.append(("llm", float(llm)))
-    if writer is not None:
-        parts.append(("writer", float(writer)))
     if not parts:
         return 0.0, "unavailable"
     if len(parts) == 1:
         name, value = parts[0]
-        # Keep legacy two-channel names when writer is absent.
-        if name == "boost" and writer is None:
+        if name == "boost":
             return round(value, 4), "boost_only_llm_unavailable"
-        if name == "llm" and writer is None:
-            return round(value, 4), "llm_only_boost_unavailable"
-        missing = [side for side in ("boost", "llm", "writer") if side != name]
-        return round(value, 4), f"{name}_only_{'_'.join(missing)}_unavailable"
-    joint = sum(value for _, value in parts) / len(parts)
-    highs = [value for _, value in parts if value >= 0.5]
-    if len(highs) >= 2:
-        joint = min(1.0, joint + AGREEMENT_BONUS)
-    if writer is None and len(parts) == 2:
-        return round(joint, 4), "llm_and_boost"
-    names = "_and_".join(name for name, _ in parts)
-    return round(joint, 4), names
+        return round(value, 4), "llm_only_boost_unavailable"
+    return round(sum(value for _, value in parts) / len(parts), 4), "llm_and_boost"
 
 
 def combine_option_signals(
@@ -545,38 +569,46 @@ def combine_option_signals(
     boost_signals: dict[str, dict[str, Any]],
     llm_option_scores: dict[str, float] | None,
     *,
+    fate_raw: dict[str, float] | None = None,
     thought_leading: str | None = None,
     probe_leading: str | None = None,
 ) -> dict[str, Any]:
-    """Blend Fate boost + LLM process + Writer rating into one option signal pack."""
+    """One Fate-adaptive option field. Writer/text rating is not a channel."""
     labels = list(options.get("options") or [])
+    raw = dict(fate_raw or {})
+    if not raw:
+        for label in labels:
+            value = (boost_signals.get(label) or {}).get("raw")
+            if value is not None and float(value) > 0:
+                raw[label] = float(value)
+    adaptive = fate_adaptive_discrimination(raw, labels)
     rows = {}
     for label in labels:
         boost = (boost_signals.get(label) or {}).get("boost")
         llm = None if not llm_option_scores or label not in llm_option_scores else llm_option_scores[label]
-        writer = None
-        if thought_leading and thought_leading in labels:
-            writer = 0.85 if thought_leading == label else 0.15
-        joint, source = blend_joint_scores(boost, llm, writer)
+        if not adaptive["discriminative"]:
+            boost = None
+            llm = None
+        joint, source = blend_joint_scores(boost, llm)
         rows[label] = {
             "boost": None if boost is None else round(float(boost), 4),
             "llm": None if llm is None else round(float(llm), 4),
-            "writer": None if writer is None else round(float(writer), 4),
             "joint": joint,
             "source": source,
             "evidence_indexes": list((boost_signals.get(label) or {}).get("evidence_indexes") or []),
         }
-    leading = _leading_from_rows(rows, fallback=thought_leading or probe_leading)
-    runner_up = _runner_up(rows, leading)
+    leading = _leading_from_rows(rows, None) if adaptive["discriminative"] else None
+    runner_up = _runner_up(rows, leading) if leading else None
     return {
         "options": labels,
         "scheme": options.get("scheme"),
         "signals": rows,
         "leading": leading,
         "runner_up": runner_up,
-        "thought_leading": thought_leading,
-        "probe_leading": probe_leading,
-        "conflict": _option_conflict(rows, thought_leading, leading),
+        "thought_leading": thought_leading if adaptive["discriminative"] else None,
+        "probe_leading": probe_leading if adaptive["discriminative"] else None,
+        "fate_adaptive": adaptive,
+        "conflict": _option_conflict(rows, thought_leading, leading) if adaptive["discriminative"] else False,
     }
 
 
@@ -585,10 +617,8 @@ def combine_line_signals(
     llm_line_scores: dict[int, float] | None,
     supporting_line_ids: list[int] | None = None,
 ) -> list[dict[str, Any]]:
+    _ = supporting_line_ids  # No synthesized line scores — only measured channels.
     llm_line_scores = dict(llm_line_scores or {})
-    if supporting_line_ids:
-        for index in supporting_line_ids:
-            llm_line_scores.setdefault(int(index), 0.7)
     by_index = {int(item["index"]): dict(item) for item in boost_lines}
     for index, score in llm_line_scores.items():
         by_index.setdefault(int(index), {"index": int(index), "boost": None, "native_score": 0.0, "source": "llm"})
@@ -1410,6 +1440,7 @@ def collect_official_signals(
         options,
         boost_options,
         probe_scores,
+        fate_raw=fate_scores,
         thought_leading=thought_leading,
         probe_leading=probe_leading,
     ) if options["options"] else {
@@ -1421,6 +1452,7 @@ def collect_official_signals(
         "thought_leading": None,
         "probe_leading": None,
         "conflict": False,
+        "fate_adaptive": {"discriminative": False, "reason": "no_options", "scores": {}},
     }
     if selection_field and selection_field.get("winner_label"):
         # Field label is a rating indicator inside the same pack — not a lock.
@@ -1437,6 +1469,8 @@ def collect_official_signals(
         "is_choice": bool(options.get("is_choice")),
         "options": options,
         "option_signals": option_pack,
+        "fate_field_label": option_pack.get("leading"),
+        "fate_adaptive": option_pack.get("fate_adaptive"),
         "option_groups": list((selection_field or {}).get("groups") or []),
         "selection_field": selection_field,
         "option_fate_scores": dict(fate_scores),
@@ -1577,8 +1611,8 @@ def build_choice_probe_messages(question: str, options: dict[str, Any], corpus, 
         "return": {
             "is_choice": True,
             "options": detected,
-            "scores": {label: 0.0 for label in detected[:4]},
-            "leading": detected[0] if detected else None,
+            "scores": {},
+            "leading": None,
             "line_scores": {},
             "supporting_line_ids": [],
         },
@@ -1773,15 +1807,15 @@ def run_answer_set_process(
         parsed["signal_only"] = True
         parsed["fate_set_kind"] = (answer_set or {}).get("set_kind")
         detected = [str(item).strip() for item in list(options.get("options") or []) if str(item).strip()]
-        # Whole-ask Fate equation — authoritative if LLM drops / invents scores.
+        # Whole-ask Fate equation, read through one adaptive comparison field.
         fate_raw = fate_option_native_scores(question, options, corpus)
-        fate_peak = max((float(v) for v in fate_raw.values() if float(v) > 0), default=0.0)
-        fate_norm = {
-            label: round(float(value) / fate_peak, 4)
-            for label, value in fate_raw.items()
-            if fate_peak > 0 and float(value) > 0
+        adaptive = fate_adaptive_discrimination(fate_raw, detected)
+        fate_field = adaptive["scores"] if adaptive["discriminative"] else {}
+        parsed["fate_option_strengths"] = dict(fate_field)
+        parsed["fate_adaptive"] = {
+            "discriminative": adaptive["discriminative"],
+            "reason": adaptive["reason"],
         }
-        parsed["fate_option_strengths"] = dict(fate_norm)
         parsed["signal_unit"] = "whole_ask"
         if detected and parsed.get("ok") and (answer_set or {}).get("set_kind") == "discrete_options":
             parsed["options"] = list(detected)
@@ -1791,17 +1825,20 @@ def run_answer_set_process(
                 for label in detected
                 if label in scores
             }
-            # LLM missed the Fate signals → carry equation strengths through.
-            if not locked and fate_norm:
-                locked = {label: fate_norm[label] for label in detected if label in fate_norm}
+            # LLM missed the Fate signals → carry adaptive equation strengths through.
+            if not locked and fate_field:
+                locked = {label: fate_field[label] for label in detected if label in fate_field}
                 parsed["option_scores_source"] = "fate_whole_ask_equation"
             else:
-                parsed["option_scores_source"] = "llm_process"
+                parsed["option_scores_source"] = "llm_process" if locked else "fate_adaptive_no_discrimination"
             parsed["option_scores"] = locked
             leading = parsed.get("leading")
             if leading is not None and str(leading).strip() not in set(detected):
                 parsed["leading"] = None
-            if parsed.get("leading") is None and locked:
+            if not adaptive["discriminative"]:
+                # Flat or position-monotonic equations are artifacts, not a peak.
+                parsed["leading"] = None
+            elif parsed.get("leading") is None and locked:
                 ranked = sorted(locked.items(), key=lambda row: (-float(row[1]), row[0]))
                 if ranked and (len(ranked) == 1 or float(ranked[0][1]) > float(ranked[1][1])):
                     parsed["leading"] = ranked[0][0]
@@ -2461,11 +2498,6 @@ def _label_regex(label: str, scheme: str | None) -> str:
     if label.isalpha() and label.isascii():
         return rf"(?i:{re.escape(label)})"
     return re.escape(label)
-
-
-def _standalone_label_regex(label: str, scheme: str | None) -> re.Pattern[str]:
-    core = _label_regex(label, scheme)
-    return re.compile(rf"(?<![\w])[\(\[（【]?\s*{core}\s*[\)\]）】]?(?![\w])")
 
 
 def _label_mention_patterns(label: str, scheme: str | None) -> list[re.Pattern[str]]:

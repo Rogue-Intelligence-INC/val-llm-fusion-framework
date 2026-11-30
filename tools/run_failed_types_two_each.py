@@ -154,20 +154,28 @@ def main() -> int:
     original = model_binding.complete
 
     def tracked(messages, **kwargs):
+        policy = ((kwargs.get("response_format") or {}).get("json_schema") or {}).get("name")
         entry = {
             "call": len(calls) + 1,
             "item": active["id"],
-            "policy": ((kwargs.get("response_format") or {}).get("json_schema") or {}).get("name"),
+            "policy": policy,
             "status": "running",
             "usage": None,
         }
+        if policy == "evidence_completion" and messages:
+            entry["user_preview"] = str(messages[-1].get("content") or "")[:3000]
         calls.append(entry)
         start = time.perf_counter()
         print(f"CALL {entry['call']} {entry['item']} {entry['policy']}", flush=True)
         try:
             kwargs["timeout"] = args.client_timeout
             result = original(messages, **kwargs)
-            entry.update(status="completed", usage=result.usage, reported_model=result.model)
+            entry.update(
+                status="completed",
+                usage=result.usage,
+                reported_model=result.model,
+                raw_preview=(result.text or "")[:400],
+            )
             return result
         except Exception as exc:
             entry.update(status="error", error_type=type(exc).__name__, error=str(exc))
@@ -187,6 +195,7 @@ def main() -> int:
     modules = [
         "evidence", "bound_fate", "choice_signals", "fuzzy_signals",
         "evidence_completion", "fate_step_correction", "fate_coverage",
+        "structure_signal_field", "sequence_signals", "multi_strength",
     ]
     report = {
         "started": datetime.now(TZ).isoformat(),

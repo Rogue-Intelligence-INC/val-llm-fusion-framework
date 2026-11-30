@@ -13,7 +13,9 @@ unchanged. Only the probe backend changes.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -446,6 +448,9 @@ def _pack_batches(question: str, lines: list[str]) -> list[list[tuple[int, str]]
 
 def score_lines(question: str, lines: list[str]) -> tuple[dict[int, float], list[dict[str, Any]]]:
     """Score every corpus line with the bound model, batching to fit n_ctx."""
+    if os.environ.get("VALHALLA_SKIP_FATE_PROBE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        # Probe-free mode: no bound-model line scoring at all.
+        return {}, []
     bound_model()
     batches = _pack_batches(question, lines)
     merged: dict[int, float] = {}
@@ -502,10 +507,18 @@ def score_lines_subset(question: str, batch: list[tuple[int, str]]) -> tuple[dic
         return left, left_traces + right_traces
 
 
+_STRUCTURE_CACHE: dict[str, dict[str, Any]] = {}
+
+
 def infer_question(session: dict, question: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """Official Fate probe: one bound-model scoring of the workspace corpus."""
     lines = list(session.get("corpus") or [])
-    scores, traces = score_lines(question, lines)
+    from valhalla_server.structure_signal_field import assign_and_compute
+    structure_scores, structure_field = assign_and_compute(question, lines, cache=_STRUCTURE_CACHE)
+    if structure_field:
+        scores, traces = structure_scores, structure_field.get("probe_calls") or []
+    else:
+        scores, traces = score_lines(question, lines)
     ranked = sorted(scores, key=lambda index: (-scores[index], index))
     values = [scores[index] for index in ranked]
     leader = ranked[0] if ranked else None
@@ -516,6 +529,7 @@ def infer_question(session: dict, question: str) -> tuple[dict[str, Any], dict[s
         for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
             if key in chunk and isinstance(chunk[key], (int, float)):
                 usage[key] += int(chunk[key])
+    assigned_answer = ((structure_field or {}).get("answer_assignment") or {}).get("answer")
     row = {
         "fog_decision": {
             "decision": "emit" if scores else "withhold",
@@ -534,7 +548,10 @@ def infer_question(session: dict, question: str) -> tuple[dict[str, Any], dict[s
         "probe_usage": usage,
         "probe_calls": traces,
         "window_limit": window,
+        "structure_signal_field": structure_field or None,
     }
+    if assigned_answer:
+        row["answer"] = assigned_answer
     returned = {
         "corpus": lines,
         "probe_backend": "bound_model",
