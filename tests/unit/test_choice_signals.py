@@ -620,5 +620,159 @@ class OfficialDecisionGateTests(unittest.TestCase):
         self.assertEqual(out["choice_signals"].get("conflict_reason"), "choice_option_signal_conflict")
 
 
+class AdaptiveFieldFormationTests(unittest.TestCase):
+    QUESTION = (
+        "Answer A, B, C, or D. Which statement is right?\n"
+        "A. First claim\nB. Second claim\nC. Third claim\nD. Fourth claim"
+    )
+
+    def _signals(self, **overrides):
+        payload = {
+            "is_choice": True,
+            "options": {"is_choice": True, "scheme": "latin", "options": ["A", "B", "C", "D"],
+                        "option_texts": {}, "source": "question"},
+            "option_signals": {"leading": "A", "conflict": False, "signals": {}},
+            "line_signals": [],
+        }
+        payload.update(overrides)
+        return payload
+
+    def _field_scores(self, option_fate_scores):
+        corpus = ["First claim appears here.", "Second claim appears here."]
+        with mock.patch.object(cs, "selection_energy_field", return_value={"winner_label": None}) as field, \
+             mock.patch.object(cs, "boost_option_signals", return_value={}):
+            cs.collect_official_signals(
+                question=self.QUESTION, corpus=corpus,
+                option_fate_scores=option_fate_scores,
+            )
+        return field.call_args.kwargs["field_scores"]
+
+    def test_position_monotonic_scores_do_not_seed_option_field(self):
+        scores = self._field_scores({"A": 3.0, "B": 2.0, "C": 1.0, "D": 0.0})
+        self.assertEqual(scores, {})
+
+    def test_discriminative_scores_are_span_scaled_before_field(self):
+        scores = self._field_scores({"A": 10.0, "B": 8.0, "C": 9.0, "D": 7.0})
+        self.assertAlmostEqual(scores["A"], 1.0)
+        self.assertAlmostEqual(scores["B"], 1.0 / 3.0, places=4)
+        self.assertAlmostEqual(scores["C"], 2.0 / 3.0, places=4)
+        self.assertAlmostEqual(scores["D"], 0.0)
+
+    def test_contrast_basins_are_propagated_to_official_signals(self):
+        basins = {"A": {"complementary": True, "windows": [{"id": 0}, {"id": 1}]}}
+        corpus = ["First claim appears here.", "Second claim appears here."]
+        with mock.patch.object(cs, "selection_energy_field", return_value={"winner_label": None}), \
+             mock.patch.object(cs, "boost_option_signals", return_value={}):
+            signals = cs.collect_official_signals(
+                question=self.QUESTION, corpus=corpus,
+                option_fate_scores={"A": 3.0, "B": 2.0, "C": 1.0, "D": 0.0},
+                contrast_basins=basins,
+            )
+        self.assertEqual(signals["contrast_basins"], basins)
+
+    def test_near_name_pool_does_not_withhold_choice_output(self):
+        from valhalla_server.fate_coverage import decide_official_output
+
+        question = "Answer A or B. Is the code FP16?"
+        corpus = ["The special code is FP64."]
+        out = decide_official_output(
+            question, corpus,
+            {"decision": "answer", "reason": "all_facets_fate_verified", "sources": [0]},
+            {},
+            {"decision": "answer", "answer": "A", "sources": [0], "model_thought": "A"},
+            choice_signals=self._signals(),
+        )
+        self.assertEqual(out["decision"], "answer")
+        self.assertEqual(out["answer"], "A")
+        self.assertIn(0, out["fate_final"]["channels"]["high_similarity_sources"])
+
+
+class FieldNativeContrastTests(unittest.TestCase):
+    def _field(self, *rows):
+        return {"signals": [
+            {"id": index, "signal_id": f"s{index}", "line_index": index,
+             "score": 0.8, "text": text}
+            for index, text in enumerate(rows)
+        ]}
+
+    def test_complementary_windows_form_option_basin(self):
+        from valhalla_server import field_retrieval
+
+        field = self._field(
+            "this is not true for all the baseline models.",
+            "the increase in model parameters does not affect the result.",
+            "precision, rather than combining different precisions.",
+        )
+        pairs = [
+            ("A", "They use different techniques, but the methods are the same."),
+            ("B", "The baseline convolution structure decreases with the increase of noise."),
+        ]
+        report = field_retrieval.contrast_field(field, pairs)
+        self.assertGreater(report["scores"]["B"], 0.0)
+        self.assertEqual(report["scores"]["A"], 0.0)
+        self.assertTrue(report["basins"]["B"]["complementary"])
+        self.assertEqual(len(report["basins"]["B"]["windows"]), 2)
+
+    def test_single_negation_window_is_not_an_attractor(self):
+        from valhalla_server import field_retrieval
+
+        field = self._field(
+            "algorithms do NOT make assumptions about the background",
+            "an unrelated line without any option anchor appears here.",
+        )
+        pairs = [
+            ("C", "The algorithms make assumptions about the background."),
+            ("D", "A completely different claim about colors."),
+        ]
+        report = field_retrieval.contrast_field(field, pairs)
+        self.assertEqual(report["scores"]["C"], 0.0)
+        self.assertEqual(report["scores"]["D"], 0.0)
+        self.assertEqual(len(report["basins"]["C"]["windows"]), 1)
+
+    def test_synonym_and_close_terms_are_fuzzy_anchors(self):
+        from valhalla_server import field_retrieval
+
+        field = self._field(
+            "the lake is not the case for this group.",
+            "freezing instead of thawing was observed on the shore.",
+        )
+        pairs = [
+            ("A", "The lake is frozen in winter."),
+            ("B", "The river stays warm all year."),
+        ]
+        report = field_retrieval.contrast_field(field, pairs)
+        self.assertGreater(report["scores"]["A"], 0.0)
+        self.assertEqual(report["scores"]["B"], 0.0)
+        anchors = {anchor for window in report["basins"]["A"]["windows"] for anchor in window["anchors"]}
+        self.assertTrue({"lake", "freezing"} & anchors)
+
+    def test_fuzzy_domination_averted_admits_single_strong_window(self):
+        from valhalla_server import field_retrieval
+
+        field = self._field("this is not true for all the baseline models.")
+        pairs = [
+            ("A", "The baseline convolution structure decreases with noise."),
+            ("B", "No shared term here at all."),
+        ]
+        fuzzy = {"domination_averted": True, "joint_candidate": {"option": "A"}}
+        self.assertEqual(field_retrieval.contrast_windows(field, pairs)["A"], 0.0)
+        self.assertGreater(
+            field_retrieval.contrast_windows(field, pairs, fuzzy=fuzzy)["A"], 0.0
+        )
+
+    def test_contrast_basin_enables_fate_structure_completion(self):
+        from valhalla_server.fate_coverage import weak_but_large_structure
+
+        basins = {
+            "A": {
+                "complementary": True,
+                "windows": [{"id": 0}, {"id": 1}],
+                "line_indexes": [0, 1],
+            }
+        }
+        self.assertTrue(weak_but_large_structure({}, {"contrast_basins": basins}))
+        self.assertFalse(weak_but_large_structure({}, {}))
+
+
 if __name__ == "__main__":
     unittest.main()

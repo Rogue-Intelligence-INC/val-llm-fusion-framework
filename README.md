@@ -11,6 +11,8 @@
 不是 RAG 的替代品、不参加 LoCoMo 榜单竞争（同题实测对比与边界见
 `docs/VALHALLA_COMPETITIVE_COMPARISON_20261113.md`）。
 
+**最新修复（2026-11-30）**：choice 结构场把窄 negation 升级为「模糊锚点 + 互补 basin」；自适应判别前置到成场之前，Fate 补强只校验证据池、不锁 winner。单测 347/347，随机 choice 2/2、NIAH 2/2 端到端通过（新输出 `output/choice-generalized-verify-20261130`）。三语详情见 [`docs/releases/choice-field-basin-generalization-20261130.md`](docs/releases/choice-field-basin-generalization-20261130.md)。
+
 **实测快照（2026-11-15 本机新鲜复跑，非历史记录）**：极限 targeted 806 题
 12/12、多模态 Fate-native 6/9、编造恒 0；本地版 312 轮极限核心 90/90、
 陷阱 37/60、编造 0/312、窗口不变性核心跨臂逐题一致。一键复现：`reproduce.ps1 --quick`

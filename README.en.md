@@ -37,6 +37,16 @@ LoCoMo leaderboard (same-question comparisons and boundaries:
    a new checkpoint (the original is untouched), with model card and
    hashed registry.
 
+## Latest fix (2026-11-30)
+
+Choice option formation now uses **fuzzy anchors + complementary basins**
+instead of a narrow negation prior. Adaptive discrimination runs before field
+formation; Fate completion only widens and verifies the evidence pool, never
+locking a winner/label/answer. Verification: **347/347** unit tests, plus a
+fresh end-to-end replay with **2/2 choice** and **2/2 NIAH**
+(`output/choice-generalized-verify-20261130`). Trilingual details:
+[`docs/releases/choice-field-basin-generalization-20261130.md`](docs/releases/choice-field-basin-generalization-20261130.md).
+
 ## Measured evidence (fresh local reruns, 2026-11-15)
 
 - Extreme targeted 806 questions: **12/12**, fabricated tokens **0**

@@ -9,10 +9,17 @@ candidate windows by four complementary channels:
 * field retrieval -- the field's own score/rank;
 * multi retrieval -- reciprocal-rank fusion of the three channels.
 
-The caller still decides the final value with a bound-model interaction.
+It also exposes field-native contrast evidence for option formation. A single
+negation window is weak evidence; two complementary windows (distinct marker,
+distinct signal and distinct anchor) form an option attractor basin, exactly as
+fuzzy complement indexes form a basin on the official Fate path. Anchor terms
+match option-exclusive tokens, their synonyms, and close field terms. The caller
+still decides the final value with a bound-model interaction.
 """
 from __future__ import annotations
 
+from difflib import SequenceMatcher
+from itertools import combinations
 import math
 import re
 from collections import Counter
@@ -35,7 +42,7 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
     "provide": ("offer", "available", "give"),
     "providing": ("offer", "offering", "available", "provide"),
     "support": ("advocate", "favor", "endorse", "back"),
-    "not": ("no", "rather", "against", "avoid"),
+    "not": ("no", "against", "avoid"),
     "freeze": ("freezing", "frozen"),
     "frozen": ("freeze", "freezing"),
     "legal": ("law", "laws", "legislation"),
@@ -50,8 +57,36 @@ _SYNONYMS: dict[str, tuple[str, ...]] = {
 _CONTRAST = ("rather than", "instead of", "whereas", "unlike", "not only",
              "no longer", "does not", "do not", "cannot", "prohibited",
              "allowed", "available for all")
-_STRONG_CONTRAST = ("rather than", "instead of", "whereas", "unlike",
-                    "available for all", "for all")
+# Contradiction cues are graded, not a fixed lexicon gate: truth negation is a
+# strong window, other contrast/negation forms are weaker windows. A window only
+# becomes an option attractor when the field also supplies option anchors, and
+# only a basin of complementary windows becomes a field score.
+_TRUTH_NEGATION = ("not true", "is false", "are false", "not the case",
+                   "incorrect", "false")
+_WEAK_NEGATION = ("does not", "do not", "did not", "cannot", "can not",
+                  "no longer", "never", "neither", "without", "fails to",
+                  "failed to", "unable to", "rather than", "instead of",
+                  "whereas", "unlike", "prohibited")
+_TRUTH_CUE_WEIGHT = 1.0
+_WEAK_CUE_WEIGHT = 0.35
+_SOFT_ANCHOR_WEIGHT = 0.45
+_SOFT_ANCHOR_RATIO = 0.82
+_COMPLEMENT_OVERLAP = 0.75
+_WINDOW_LIMIT = 8
+# Function words can be "exclusive" to one option purely by chance. They carry
+# no claim identity and must not become anchors, even through synonym expansion.
+_ANCHOR_STOPWORDS = frozenset({
+    "about", "above", "after", "again", "against", "all", "also", "any",
+    "because", "been", "before", "being", "between", "both", "can", "could",
+    "did", "does", "doing", "done", "each", "from", "had", "has", "have",
+    "her", "here", "hers", "herself", "him", "himself", "his", "how", "into",
+    "its", "itself", "just", "may", "more", "most", "many", "might", "must",
+    "neither", "other", "others", "our", "ours", "out", "over", "same", "she",
+    "should", "some", "such", "than", "that", "their", "theirs", "them",
+    "themselves", "then", "there", "these", "they", "this", "those", "through",
+    "under", "until", "very", "was", "were", "what", "when", "where", "which",
+    "while", "who", "will", "with", "would", "your",
+})
 
 
 def enabled() -> bool:
@@ -121,6 +156,163 @@ def _rrf(rankings: list[tuple[list[int], float]]) -> dict[int, float]:
         for position, idx in enumerate(ordering):
             fused[idx] = fused.get(idx, 0.0) + weight / (60.0 + position)
     return fused
+
+
+def _anchor_terms(pairs: list[tuple[str, str]]) -> dict[str, dict[str, float]]:
+    """Option-exclusive terms, including generic synonyms from the field retriever."""
+    expanded = {
+        label: {
+            term: weight for term, weight in _expanded_terms(body).items()
+            if term not in _ANCHOR_STOPWORDS
+        }
+        for label, body in pairs
+    }
+    owners: dict[str, set[str]] = {}
+    for label, terms in expanded.items():
+        for term in terms:
+            owners.setdefault(term, set()).add(label)
+    return {
+        label: {
+            term: weight for term, weight in terms.items()
+            if len(owners.get(term) or ()) == 1
+        }
+        for label, terms in expanded.items()
+    }
+
+
+def _cue(text: str) -> tuple[float, str | None]:
+    low = (text or "").casefold()
+    for marker in _TRUTH_NEGATION:
+        if marker in low:
+            return _TRUTH_CUE_WEIGHT, marker
+    for marker in _WEAK_NEGATION:
+        if marker in low:
+            return _WEAK_CUE_WEIGHT, marker
+    return 0.0, None
+
+
+def _anchor_mass(row_tokens: set[str], anchors: dict[str, float],
+                 idf: dict[str, float]) -> tuple[float, set[str]]:
+    """Exact, synonymous and close field terms all contribute anchor mass."""
+    matched: set[str] = set()
+    mass = 0.0
+    for term, weight in anchors.items():
+        if term in row_tokens:
+            matched.add(term)
+            mass += idf.get(term, 1.0) * weight
+    for token in sorted(row_tokens):
+        if token in _ANCHOR_STOPWORDS:
+            continue
+        if len(token) < 5 or token in anchors or any(
+            len(term) >= 5 and SequenceMatcher(None, token, term).ratio() >= _SOFT_ANCHOR_RATIO
+            for term in anchors
+        ):
+            continue
+        near = max(
+            (term for term in anchors if len(term) >= 5),
+            key=lambda term: SequenceMatcher(None, token, term).ratio(),
+            default=None,
+        )
+        if near is None or SequenceMatcher(None, token, near).ratio() < _SOFT_ANCHOR_RATIO:
+            continue
+        matched.add(near)
+        mass += idf.get(near, 1.0) * _SOFT_ANCHOR_WEIGHT
+    return mass, matched
+
+
+def _contrast_window_report(field: dict[str, Any],
+                            pairs: list[tuple[str, str]]) -> dict[str, list[dict[str, Any]]]:
+    report: dict[str, list[dict[str, Any]]] = {label: [] for label, _body in pairs}
+    rows = _sentences(field)
+    if not rows or len(pairs) < 2:
+        return report
+    idf = _idf_rows(rows)
+    anchors = _anchor_terms(pairs)
+    for label, body in pairs:
+        terms = anchors.get(label) or {}
+        if not terms:
+            continue
+        ordering, _hits = _query_ranking(rows, body, idf)
+        for idx in ordering[:_WINDOW_LIMIT]:
+            row = rows[idx]
+            cue_weight, marker = _cue(row["text"])
+            if not cue_weight or marker is None:
+                continue
+            mass, matched = _anchor_mass(row["tokens"], terms, idf)
+            if mass <= 0:
+                continue
+            evidence = cue_weight * mass * (0.25 + float(row["score"] or 0.0))
+            report[label].append({
+                "id": row["id"],
+                "line_index": row["line_index"],
+                "marker": marker,
+                "cue": "truth_negation" if cue_weight == _TRUTH_CUE_WEIGHT else "contrast",
+                "anchors": sorted(matched),
+                "evidence": round(evidence, 4),
+            })
+    return report
+
+
+def _basin_mass(windows: list[dict[str, Any]]) -> tuple[float, float]:
+    """Complementary windows attract like fuzzy gravity; no fixed bonus."""
+    mass = sum(float(item["evidence"]) for item in windows)
+    attraction = 0.0
+    for left, right in combinations(windows, 2):
+        if left["id"] == right["id"] or left["line_index"] == right["line_index"]:
+            continue
+        a, b = set(left["anchors"]), set(right["anchors"])
+        union = a | b
+        overlap = len(a & b) / max(len(union), 1)
+        if overlap >= _COMPLEMENT_OVERLAP:
+            continue
+        attraction += min(float(left["evidence"]), float(right["evidence"])) * (1.0 - overlap)
+    return mass + attraction, attraction
+
+
+def contrast_field(field: dict[str, Any], pairs: list[tuple[str, str]],
+                   fuzzy: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Field-native contrast basins, with a Fate fuzzy override.
+
+    Two complementary windows are required: distinct marker, distinct signal,
+    and distinct anchors. A single strong window is admitted only when the
+    official fuzzy field already averted a raw-peak domination for that option.
+    """
+    windows = _contrast_window_report(field, pairs)
+    fuzzy = fuzzy if isinstance(fuzzy, dict) else {}
+    joint_option = (fuzzy.get("joint_candidate") or {}).get("option")
+    override = bool(fuzzy.get("domination_averted") and joint_option)
+    scores: dict[str, float] = {}
+    basins: dict[str, Any] = {}
+    for label, items in windows.items():
+        total, attraction = _basin_mass(items)
+        distinct_markers = len({item["marker"] for item in items})
+        distinct_signals = len({item["id"] for item in items})
+        strong = [item for item in items if item["cue"] == "truth_negation"]
+        complementary = (
+            len(items) >= 2 and distinct_markers >= 2 and distinct_signals >= 2
+        )
+        allowed = complementary or (
+            override and str(joint_option) == str(label) and bool(strong)
+        )
+        scores[label] = round(total, 4) if allowed else 0.0
+        basins[label] = {
+            "score": scores[label],
+            "raw_mass": round(total, 4),
+            "attraction": round(attraction, 4),
+            "complementary": bool(complementary),
+            "windows": items,
+            "line_indexes": sorted({
+                item["line_index"] for item in items
+                if type(item["line_index"]) is int
+            }),
+        }
+    return {"scores": scores, "basins": basins}
+
+
+def contrast_windows(field: dict[str, Any], pairs: list[tuple[str, str]],
+                     fuzzy: dict[str, Any] | None = None) -> dict[str, float]:
+    """Option contrast scores from field-native, complementary windows."""
+    return contrast_field(field, pairs, fuzzy=fuzzy)["scores"]
 
 
 def _query_ranking(rows: list[dict[str, Any]], query: str,
@@ -250,27 +442,3 @@ def retrieve_choice_units(query: str, field: dict[str, Any],
         if len(units) >= limit:
             break
     return units
-
-
-def strong_contrast_cues(field: dict[str, Any],
-                         pairs: list[tuple[str, str]]) -> dict[str, int]:
-    """Count exact contrast windows retrieved for each option.
-
-    This is a field prior, not an answer lookup: it only records whether the
-    retrieved evidence explicitly contrasts a universal policy with a
-    group-only one.
-    """
-    rows = _sentences(field)
-    if not rows:
-        return {}
-    idf = _idf_rows(rows)
-    cues: dict[str, int] = {}
-    for label, body in pairs:
-        ordering, hits = _query_ranking(rows, body, idf)
-        count = 0
-        for idx in ordering[:8]:
-            lowered = rows[idx]["text"].casefold()
-            if hits.get(idx) and any(marker in lowered for marker in _STRONG_CONTRAST):
-                count += 1
-        cues[label] = count
-    return cues

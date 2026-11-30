@@ -570,6 +570,7 @@ def combine_option_signals(
     llm_option_scores: dict[str, float] | None,
     *,
     fate_raw: dict[str, float] | None = None,
+    adaptive: dict[str, Any] | None = None,
     thought_leading: str | None = None,
     probe_leading: str | None = None,
 ) -> dict[str, Any]:
@@ -581,7 +582,7 @@ def combine_option_signals(
             value = (boost_signals.get(label) or {}).get("raw")
             if value is not None and float(value) > 0:
                 raw[label] = float(value)
-    adaptive = fate_adaptive_discrimination(raw, labels)
+    adaptive = adaptive if isinstance(adaptive, dict) else fate_adaptive_discrimination(raw, labels)
     rows = {}
     for label in labels:
         boost = (boost_signals.get(label) or {}).get("boost")
@@ -929,6 +930,7 @@ def build_selection_option_groups(
     corpus,
     *,
     fate_scores: dict[str, float] | None = None,
+    field_scores: dict[str, float] | None = None,
     connections: dict[str, list[tuple[int, float, str]]] | None = None,
     line_responses: dict[int, float] | None = None,
 ) -> list[dict[str, Any]]:
@@ -943,6 +945,10 @@ def build_selection_option_groups(
     labels = list((options or {}).get("options") or [])
     texts = dict((options or {}).get("option_texts") or {})
     fate_scores = fate_scores if isinstance(fate_scores, dict) else {}
+    # ``field_scores`` is the post-adjudication field; an explicit empty dict
+    # means "no discriminative equation" and must not fall back to raw mass.
+    field_formed = isinstance(field_scores, dict)
+    rank_scores = field_scores if field_formed else fate_scores
     native_probe: dict[int, float] = {}
     if isinstance(line_responses, dict):
         for key, value in line_responses.items():
@@ -977,13 +983,17 @@ def build_selection_option_groups(
             sid_corpus,
         )
         try:
-            pre_score = float(fate_scores.get(label) or 0.0)
+            pre_score = float(rank_scores.get(label) or 0.0)
         except (TypeError, ValueError):
             pre_score = 0.0
         if pre_score < 0:
             pre_score = 0.0
+        try:
+            native_score = float(fate_scores.get(label) or 0.0)
+        except (TypeError, ValueError):
+            native_score = 0.0
         connect_mass = float(sum(score for _, score, _ in rows))
-        if pre_score <= 0 and rows:
+        if not field_formed and pre_score <= 0 and rows:
             pre_score = connect_mass
         # Strength = structure energy of the thesis's primary module (most members).
         # Same formula as module field — no hand-tuned multipliers.
@@ -1033,7 +1043,7 @@ def build_selection_option_groups(
             "fate_total": float(pre_score),
             "n_layers": max(1, len(layers)),
             "layers": layers,
-            "fate_native": float(pre_score),
+            "fate_native": native_score,
             "connect_channels": [channel for _, _, channel in rows],
         })
     return groups
@@ -1174,6 +1184,7 @@ def selection_energy_field(
     corpus,
     *,
     fate_scores: dict[str, float] | None = None,
+    field_scores: dict[str, float] | None = None,
     line_responses: dict[int, float] | None = None,
     connections: dict[str, list[tuple[int, float, str]]] | None = None,
 ) -> dict[str, Any]:
@@ -1191,6 +1202,7 @@ def selection_energy_field(
     groups = build_selection_option_groups(
         options, corpus,
         fate_scores=fate_scores,
+        field_scores=field_scores,
         connections=connections,
         line_responses=line_responses,
     )
@@ -1383,6 +1395,7 @@ def collect_official_signals(
     thought: str | None = None,
     llm_probe: dict[str, Any] | None = None,
     option_fate_scores: dict[str, float] | None = None,
+    contrast_basins: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     options = infer_choice_options(question, corpus)
     if llm_probe and llm_probe.get("ok") and llm_probe.get("options") and not options["options"]:
@@ -1396,13 +1409,14 @@ def collect_official_signals(
                 "option_texts": {},
                 "source": "llm_probe",
             }
-    # One system: connect → Fate boost → blend with LLM process + Writer rating.
+    # One system: connect → discriminate → Fate field → joint option pack.
     selection_field = None
     option_only = False
     connections: dict[str, list[tuple[int, float, str]]] | None = None
     fate_scores: dict[str, float] = dict(option_fate_scores or {}) if option_fate_scores is not None else {}
     line_responses = _normalize_responses(responses, len(_corpus_texts(corpus)))
-    if selection_option_bodies_ready(options):
+    bodies_ready = selection_option_bodies_ready(options)
+    if bodies_ready:
         texts = dict((options or {}).get("option_texts") or {})
         connections = {
             label: connect_option_to_corpus((texts.get(label) or "").strip(), corpus)
@@ -1412,22 +1426,43 @@ def collect_official_signals(
             fate_scores = fate_option_native_scores(
                 question, options, corpus, connections=connections,
             )
+    elif selection_options_identified(options) and option_fate_scores is None:
+        fate_scores = fate_option_native_scores(question, options, corpus)
+    # Adaptive discrimination is part of field formation, not an output filter.
+    # A flat / position-monotonic equation must not seed an option winner.
+    option_labels = [str(item) for item in (options.get("options") or []) if str(item).strip()]
+    adaptive = fate_adaptive_discrimination(fate_scores, option_labels) if option_labels else {
+        "discriminative": False,
+        "available": False,
+        "reason": "no_options",
+        "scores": {},
+    }
+    field_scores = (
+        dict(adaptive["scores"])
+        if adaptive.get("discriminative") and adaptive.get("available")
+        else {}
+    )
+    if bodies_ready:
         selection_field = selection_energy_field(
             options, corpus,
             fate_scores=fate_scores,
+            field_scores=field_scores,
             line_responses=line_responses,
             connections=connections,
         )
         option_only = True
     elif selection_options_identified(options):
         selection_field = selection_energy_field(
-            options, corpus, fate_scores=fate_scores, line_responses=line_responses,
+            options, corpus,
+            fate_scores=fate_scores,
+            field_scores=field_scores,
+            line_responses=line_responses,
         )
     boost_options = (
         boost_option_signals(
             question, corpus, options, responses,
             connections=connections,
-            fate_scores=fate_scores or None,
+            fate_scores=field_scores or None,
         )
         if options["options"]
         else {}
@@ -1441,6 +1476,7 @@ def collect_official_signals(
         boost_options,
         probe_scores,
         fate_raw=fate_scores,
+        adaptive=adaptive,
         thought_leading=thought_leading,
         probe_leading=probe_leading,
     ) if options["options"] else {
@@ -1474,6 +1510,9 @@ def collect_official_signals(
         "option_groups": list((selection_field or {}).get("groups") or []),
         "selection_field": selection_field,
         "option_fate_scores": dict(fate_scores),
+        "contrast_basins": (
+            dict(contrast_basins) if isinstance(contrast_basins, dict) else {}
+        ),
         "option_only": option_only,
         "llm_strong_reference": None,
         "llm_process_signals": bool(isinstance(llm_probe, dict) and llm_probe.get("ok")),

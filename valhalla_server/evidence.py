@@ -6,6 +6,7 @@ import json
 import os
 import re
 from uuid import uuid4
+from typing import Any
 
 from valhalla_server import bound_fate, internal, model_binding
 from valhalla_server.evidence_completion import (
@@ -63,9 +64,29 @@ def _structure_option_scores(row) -> dict[str, float] | None:
     if not isinstance(assignment, dict):
         return None
     scores = assignment.get("scores")
-    if not isinstance(scores, dict) or not scores:
+    if not isinstance(scores, dict):
         return None
+    # An empty field is an explicit "no discriminative equation" decision;
+    # it must not be replaced by a fresh native probe.
     return {str(label): float(value) for label, value in scores.items()}
+
+
+def _structure_contrast_basins(row) -> dict[str, Any] | None:
+    """Complementary contrast windows formed on the Fate structure field.
+
+    This is field-native large structure: it can nominate evidence for Fate 补齐,
+    but it never becomes an output-side winner or answer by itself.
+    """
+    if not isinstance(row, dict):
+        return None
+    field = row.get("structure_signal_field")
+    if not isinstance(field, dict):
+        return None
+    assignment = field.get("option_assignment")
+    if not isinstance(assignment, dict):
+        return None
+    basins = assignment.get("contrast_basins")
+    return dict(basins) if isinstance(basins, dict) else None
 
 
 def workspace_key(tenant: str, session_id: str, model: str) -> SessionKey:
@@ -276,10 +297,12 @@ def apply_dual_strength_reinforcement(row, session, corpus, question, completion
     return reinforced, True
 
 
-def apply_structure_completion(row, session, corpus, question, completion=None, fuzzy_analysis=None):
+def apply_structure_completion(row, session, corpus, question, completion=None,
+                               fuzzy_analysis=None, choice_signals=None):
     """Weak signals with a large structure: Fate 补齐 before the final gate.
 
-    Complements / basins nominate the pool; ``complete()`` selects sources.
+    Fuzzy complements and field-native contrast basins only nominate the pool;
+    ``complete()`` selects sources. The basin never renames or locks a winner.
     Dual-strength 补强 already covers the exact-entity conflict case.
     """
     prior = dict(completion) if isinstance(completion, dict) else {"status": "not_called"}
@@ -294,12 +317,19 @@ def apply_structure_completion(row, session, corpus, question, completion=None, 
         if comparison.get("n_strong") == 1 and not comparison.get("disagreement"):
             # Single strong exact line already selected; do not re-complete as structure.
             return prior, False
-    if not weak_but_large_structure(fuzzy_analysis):
+    if not weak_but_large_structure(fuzzy_analysis, choice_signals):
         return prior, False
     indexes = [
         index for index in ((fuzzy_analysis or {}).get("complement_indexes") or [])
         if type(index) is int and 0 <= index < len(corpus or [])
     ]
+    basins = (choice_signals or {}).get("contrast_basins") if isinstance(choice_signals, dict) else None
+    for item in (basins or {}).values():
+        if not isinstance(item, dict) or not item.get("complementary"):
+            continue
+        for index in item.get("line_indexes") or []:
+            if type(index) is int and 0 <= index < len(corpus or []) and index not in indexes:
+                indexes.append(index)
     responses = native_responses(row or {}, corpus) if row else {}
     include = [(index, "fuzzy_complement_signal") for index in indexes]
     include.extend(sequence_include_indexes(
@@ -841,12 +871,14 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
         thought=thought,
         llm_probe=llm_probe if isinstance(llm_probe, dict) else None,
         option_fate_scores=_structure_option_scores(saved.get("row") or {}),
+        contrast_basins=_structure_contrast_basins(saved.get("row") or {}),
     )
     fuzzy = analyze_fuzzy_signals(question=question, choice_signals=signals, line_signals=signals.get("line_signals"))
     # Weak-but-large-structure: Fate 补齐 after LLM process, then adjudicate.
     if not reinforced and not (winner_indexes and early_adj.get("anti_contamination")):
         completion, structured = apply_structure_completion(
-            saved.get("row") or {}, saved.get("session") or session, corpus, question, completion, fuzzy,
+            saved.get("row") or {}, saved.get("session") or session, corpus, question,
+            completion, fuzzy, signals,
         )
         if structured:
             organized = _merge_reinforcement_sources(organized, corpus, completion)

@@ -483,9 +483,21 @@ def weak_but_large_structure(fuzzy_analysis, choice_signals=None) -> bool:
     Individual peaks are not decisive (fuzzy field), yet complements / basins /
     multi-signal composition give Fate enough structure to complete evidence.
     """
+    choice = choice_signals if isinstance(choice_signals, dict) else {}
+    # Field-native contrast basins are the same kind of weak-but-large
+    # structure: complementary windows widen the evidence pool for Fate 补齐.
+    # They never authorize an answer or rename a label on their own.
+    contrast = choice.get("contrast_basins") or {}
+    if isinstance(contrast, dict):
+        for item in contrast.values():
+            if not isinstance(item, dict):
+                continue
+            windows = item.get("windows") or []
+            if item.get("complementary") and len(windows) >= 2:
+                return True
     fuzzy = fuzzy_analysis or {}
     if not fuzzy.get("is_fuzzy"):
-        pre = (choice_signals or {}).get("fuzzy") if isinstance(choice_signals, dict) else None
+        pre = choice.get("fuzzy")
         fuzzy = pre or fuzzy
     if not isinstance(fuzzy, dict) or not fuzzy.get("is_fuzzy"):
         return False
@@ -612,6 +624,13 @@ def decide_official_output(question, corpus, verification, completion, release, 
     completion = completion if isinstance(completion, dict) else {}
     release = dict(release or {})
     corpus = list(corpus or [])
+    choice_channel = _choice_channel(choice_signals)
+    strength_channel = _joint_strength_channel(choice_signals)
+    fuzzy_channel = _fuzzy_channel(fuzzy_analysis)
+    # Choice output is an option id, not a requested exact identifier. Its
+    # winner/completion pool naturally carries unrelated exact tokens, so the
+    # near-name check stays diagnostic there instead of becoming a veto.
+    choice_output = bool(choice_channel and choice_channel.get("is_choice"))
     authorized = _authorized_source_indexes(verification, corpus)
     emit_sources = [index for index in (release.get("sources") or []) if type(index) is int]
     completed_sources = [index for index in (completion.get("sources") or []) if type(index) is int]
@@ -683,9 +702,6 @@ def decide_official_output(question, corpus, verification, completion, release, 
     def finish(decision, reason, *, answer=None, sources=None):
         final["decision"] = decision
         final["reason"] = reason
-        choice_channel = _choice_channel(choice_signals)
-        strength_channel = _joint_strength_channel(choice_signals)
-        fuzzy_channel = _fuzzy_channel(fuzzy_analysis)
         if choice_channel:
             final["channels"]["choice_signals"] = choice_channel
         if strength_channel:
@@ -712,12 +728,15 @@ def decide_official_output(question, corpus, verification, completion, release, 
         payload["multi_strength"] = multi_strength
         return payload
 
-    if similar and (_thought_recorded(release) or release.get("decision") == "answer" or fate_completion_pass or fate_verified):
+    if similar and not choice_output and (
+        _thought_recorded(release) or release.get("decision") == "answer"
+        or fate_completion_pass or fate_verified
+    ):
         return finish("abstain", "high_similarity_near_name")
 
     # Group-signal high similarity: same withhold family as near-name, for fields.
     adj = (multi_strength or {}).get("field_adjudication") or {}
-    if adj.get("similar_groups") and not (fuzzy_analysis or {}).get("is_fuzzy"):
+    if adj.get("similar_groups") and not choice_output and not (fuzzy_analysis or {}).get("is_fuzzy"):
         final["channels"]["group_similarity"] = {
             "similar_groups": True,
             "similar_group_ids": list(adj.get("similar_group_ids") or []),

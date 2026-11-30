@@ -34,6 +34,15 @@ Valhalla は **Fate ネイティブな長時程メモリ基盤**です。検索�
 5. **焼き戻し** — 構造を基礎モデルへ書き戻して新しいチェックポイント
    を生成します（原モデルは不変）。モデルカードとハッシュ登録表付き。
 
+## 最新の修正（2026-11-30）
+
+choice の選択肢形成を、狭い否定語の prior から **あいまいアンカー＋相補
+basin** へ更新しました。適応判別は場形成前に実行し、Fate 補强は証拠
+プールの拡張・検証のみ行い、winner / label / answer をロックしません。
+検証：単体テスト **347/347**、新規 End-to-End リプレイで choice **2/2**、
+NIAH **2/2**（`output/choice-generalized-verify-20261130`）。三言語の詳細は
+[`docs/releases/choice-field-basin-generalization-20261130.md`](docs/releases/choice-field-basin-generalization-20261130.md) を参照。
+
 ## 実測エビデンス（2026-11-15 本機で新鮮再実行）
 
 - Extreme targeted 806 問：**12/12**、捏造トークン **0**

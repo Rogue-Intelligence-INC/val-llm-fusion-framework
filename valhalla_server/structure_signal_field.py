@@ -347,6 +347,7 @@ def _read_field_answer(query: str, signal: dict[str, Any]) -> tuple[dict[str, An
 
 def _assign_choice_options(query: str, field: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Id-bound interaction assigning comparative support to option labels."""
+    from valhalla_server import field_retrieval
     from valhalla_server.bound_fate import _extract_json
 
     pairs = re.findall(r"(?m)^([A-D])\.\s*(.+)$", query or "")
@@ -423,7 +424,6 @@ def _assign_choice_options(query: str, field: dict[str, Any]) -> tuple[dict[str,
         ).hexdigest(),
     )
     original_units = list(units)
-    from valhalla_server import field_retrieval
     if field_retrieval.enabled():
         retrieved = field_retrieval.retrieve_choice_units(query, field, pairs)
         if retrieved:
@@ -460,7 +460,6 @@ def _assign_choice_options(query: str, field: dict[str, Any]) -> tuple[dict[str,
         "units": units,
     }
     system_prompt = CHOICE_SYSTEM
-    from valhalla_server import field_retrieval
     if field_retrieval.enabled():
         system_prompt = CHOICE_SYSTEM + "\n" + CHOICE_RETRIEVAL_NOTE
     messages = [
@@ -496,33 +495,46 @@ def _assign_choice_options(query: str, field: dict[str, Any]) -> tuple[dict[str,
             value = 0.0
         scores[label] = min(10.0, max(0.0, value))
     raw_scores = dict(scores)
-    contrast_cues: dict[str, int] = {}
-    from valhalla_server import field_retrieval
+    contrast: dict[str, float] = {}
+    contrast_basins: dict[str, Any] = {}
+    adjusted = dict(raw_scores)
     if field_retrieval.enabled():
-        contrast_cues = field_retrieval.strong_contrast_cues(field, pairs)
-        adjusted = {
-            label: scores[label] + 3.0 * contrast_cues.get(label, 0)
-            for label in labels
-        }
-    else:
-        adjusted = dict(scores)
-    winner = max(labels, key=lambda label: (adjusted[label], -labels.index(label)))
-    assigned = {label: min(10.0, scores[label]) for label in labels}
-    assigned[winner] = 10.0
-    for label in labels:
-        if label != winner:
-            assigned[label] = min(assigned[label], 5.0)
+        report = field_retrieval.contrast_field(field, pairs)
+        contrast = report["scores"]
+        contrast_basins = report["basins"]
+        top_contrast = max(contrast.values(), default=0.0)
+        span = max(raw_scores.values()) - min(raw_scores.values())
+        if top_contrast > 0 and span > 0:
+            adjusted = {
+                label: raw_scores[label] + span * contrast.get(label, 0.0) / top_contrast
+                for label in labels
+            }
+    from valhalla_server import choice_signals
+    adaptive = choice_signals.fate_adaptive_discrimination(adjusted, labels)
+    discriminative = bool(adaptive.get("discriminative") and adaptive.get("available"))
+    assigned = dict(adaptive["scores"]) if discriminative else {}
+    winner = (
+        max(labels, key=lambda label: (assigned[label], -labels.index(label)))
+        if assigned else None
+    )
     entry.update(
         ok=True, best=winner, raw_best=best, scores=assigned,
-        raw_scores=raw_scores, contrast_cues=contrast_cues,
+        raw_scores=raw_scores, contrast_windows=contrast, contrast_basins=contrast_basins,
         adjusted_scores=adjusted,
+        fate_adaptive={
+            "discriminative": adaptive["discriminative"],
+            "available": adaptive["available"],
+            "reason": adaptive["reason"],
+        },
     )
     return {
         "best": winner,
         "scores": assigned,
         "raw_scores": raw_scores,
-        "contrast_cues": contrast_cues,
+        "contrast_windows": contrast,
+        "contrast_basins": contrast_basins,
         "adjusted_scores": adjusted,
+        "fate_adaptive": entry["fate_adaptive"],
     }, [entry]
 
 
