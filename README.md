@@ -29,7 +29,7 @@ premise 毒行不再出口、只出真行）、卸载选片放宽（核心 6/8 �
 
 - **ValhallaBase 是本体，LM 只是解码头。** 网关在本进程内解密 `valhalla_base.exe`，以 `serve` 跑在内部端口 8787（`valhalla-base-v1`），烘焙模型作为 `VALHALLA_LM_MODEL` 挂上。
 - **生产参数**：`decode=hybrid`、`follow_up_decode=native_follow_up_aware`、`fate_ingress_routing=quad_cycle`、`fate_qa_feedback=true`、`VALHALLA_DYNAMIC_CORPUS_FRAGMENTS=1`。open 走 native，mcq 走 LM 头。
-- **会话不隔离**：同一模型的多轮请求共用一个 Fate 会话，网关把返回的 session 带回下一轮。
+- **会话按租户隔离（2026-11-16）**：会话键是（租户, session_id, 模型）。租户由 API Key 决定，session_id 取请求头 `X-Session-Id` 或请求体 `session_id`（缺省 `default`）。会话存 SQLite（`data/sessions.db`），重启不丢。多 Key、配额、限流与明文缓存清理见 [`docs/SERVER_TENANCY.md`](docs/SERVER_TENANCY.md)。
 - **Fate 裁决优先**：每题的 `fog_decision`（emit/abstain/defer）由引擎给出，网关必须执行——判 abstain 时返回“根据已摄入的资料无法确定。”，不再把检索文本硬发给用户；裁决记录在响应的 `valhalla.fog_decision` 里。
 - **24B 混合解码头（valhalla-transformer 路线）**：Fate 放行后，可由 Mistral-24B 只根据 Valhalla 检索到的证据行生成干净答案（`valhalla_server/mistral_head.py`，llama.cpp 服务在 18080，环境变量 `VALHALLA_MISTRAL_URL` / `VALHALLA_DECODE_HEAD=mistral`）。解码头不看全语料、无权推翻 Fate 的 abstain；不可达时回退原生文本。
 

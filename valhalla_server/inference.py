@@ -1,54 +1,57 @@
 """Serve one baked checkpoint. Weights are decrypted from the vault on load.
 
 The plaintext copy lives under runtime/.cache/<model_id> only while this
-process holds the model. Run with the Valhalla venv python (torch).
+process holds the model. The engine (ValhallaBase, VALHALLA_LM_MODEL) and
+transformers both need a folder path, so weights cannot stay in memory
+only; instead the folder is owned by this PID (runtime.own_dir), removed
+at exit/signal, and purged at the next start if this process died.
+Run with the Valhalla venv python (torch).
 """
 
 from __future__ import annotations
 
-import atexit
 import shutil
 import threading
 from pathlib import Path
 
-from valhalla_server.config import CACHE, VAULT
+from valhalla_server import config, runtime
+from valhalla_server.config import VAULT
 from valhalla_server.pipeline import model_row
 from valhalla_server.valenc import decrypt_file, load_key
 
 _lock = threading.Lock()
+_mat_lock = threading.Lock()
 _loaded: dict[str, tuple] = {}
 
 
-def _cleanup_cache() -> None:
-    for model_id in list(_loaded):
-        weights = CACHE / model_id / "model.safetensors"
-        try:
-            weights.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-atexit.register(_cleanup_cache)
-
-
 def _materialize(model_id: str) -> Path:
-    dest = CACHE / model_id
-    weights = dest / "model.safetensors"
-    if weights.is_file():
-        return dest
-    vault = VAULT / model_id
-    enc = vault / "model.safetensors.enc"
-    if not enc.is_file():
+    if not model_id or "/" in model_id or "\\" in model_id or model_id in (".", ".."):
         raise FileNotFoundError(f"模型 {model_id} 还没有加密权重。")
-    dest.mkdir(parents=True, exist_ok=True)
-    for item in vault.iterdir():
-        if item.is_file() and item.suffix != ".enc":
-            shutil.copy(item, dest / item.name)
-    decrypt_file(enc, weights, load_key())
-    if weights.read_bytes()[:8] == b"VALENC1\x00":
-        weights.unlink(missing_ok=True)
-        raise RuntimeError("权重解密失败。")
-    return dest
+    with _mat_lock:
+        dest = Path(config.CACHE) / model_id
+        weights = dest / "model.safetensors"
+        if weights.is_file():
+            owner = runtime._owner_of_dir(dest)
+            if owner is None or not runtime.pid_alive(owner):
+                runtime.own_dir(dest)
+            return dest
+        vault = VAULT / model_id
+        enc = vault / "model.safetensors.enc"
+        if not enc.is_file():
+            raise FileNotFoundError(f"模型 {model_id} 还没有加密权重。")
+        runtime.own_dir(dest)
+        for item in vault.iterdir():
+            if item.is_file() and item.suffix != ".enc":
+                shutil.copy(item, dest / item.name)
+        try:
+            decrypt_file(enc, weights, load_key())
+            with weights.open("rb") as fh:
+                if fh.read(8) == b"VALENC1\x00":
+                    raise RuntimeError("权重解密失败。")
+        except BaseException:
+            weights.unlink(missing_ok=True)
+            raise
+        return dest
 
 
 def _load(model_id: str):

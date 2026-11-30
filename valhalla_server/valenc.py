@@ -12,9 +12,11 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from valhalla_server.config import KEY_FILE
+
 MAGIC = b"VALENC1\x00"
 CHUNK = 1 << 20
-DEFAULT_KEY = Path(os.environ.get("VALHALLA_KEY_FILE", r"C:\Ai\valhalla-key.bin"))
+DEFAULT_KEY = KEY_FILE  # VALHALLA_KEY_FILE via config/.env
 
 
 def load_key(path: Path | None = None) -> bytes:

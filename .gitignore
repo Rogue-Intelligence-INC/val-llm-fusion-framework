@@ -10,3 +10,23 @@ runtime/*.enc
 *.log
 *.err
 *.zip
+# Local machine config (paths, keys). Template: .env.example
+.env
+# Plaintext artifacts must never be committed (decrypted engines / weights / keys)
+**/.cache/
+*.safetensors
+*.dec
+*.key
+*-key.bin
+# Local sqlite state (also under data/, which is ignored)
+*.db
+*.db-wal
+*.db-shm
+
+# Complete synthetic evaluation traces/checkpoints are local artifacts.
+tests/validation_runs/
+# Local benchmark / failed-types dumps (GBs). Version notes live under docs/releases/.
+output/
+# One-off local debug scripts
+_*.py
+tools/_wpart*.py

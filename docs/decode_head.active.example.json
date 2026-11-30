@@ -1,0 +1,5 @@
+{
+  "url": "http://127.0.0.1:18082/v1/chat/completions",
+  "model": "mistral-24b-valhalla-q4",
+  "note": "Example only. Copy to data/decode_head.active.json (gitignored) or set VALHALLA_DECODE_HEAD_CONFIG. This attaches the official evidence completion writer to an already-running Valhalla-modified 24B llama-server. It does not load a model into ValhallaBase."
+}

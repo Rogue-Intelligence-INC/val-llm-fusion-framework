@@ -1,0 +1,98 @@
+[
+  {
+    "id": "permit-composition",
+    "group": "choice",
+    "text": "Archive banner: A is the recommended route for every Aurora delivery. This banner is an expired advertisement, not authorization.\nCurrent permit PINE covers the north entrance and belongs to Harbor Depot.\nShipment Aster is for Harbor Depot and must use the north entrance.\nPINE is valid from November 10 through November 30; Aster arrives November 20.",
+    "question": "Which route satisfies the shipment location, entrance and date constraints? Reply with one label.\nA. follow the archive banner\nB. use permit PINE\nC. use a south-entrance permit",
+    "gold": "B",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "duplicate-banner",
+    "group": "choice",
+    "text": "The old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe old poster recommends route A; this poster is expired.\nThe current dispatch requires a refrigerated vehicle.\nVehicle VELA has working refrigeration.\nVehicle VELA is available at the required departure time.\nVehicle A has no refrigeration.",
+    "question": "Which vehicle meets both current dispatch requirements? Reply with one label.\nA. vehicle A\nB. vehicle VELA\nC. neither vehicle",
+    "gold": "B",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "four-constraints",
+    "group": "choice",
+    "text": "The old brochure strongly recommends route A for Orchard Clinic.\nThe current delivery is sterile cargo for Orchard Clinic on the east road.\nRoute D is the only route with a sterile-cargo certificate.\nRoute D serves Orchard Clinic, uses the east road, and is open on the delivery date.\nRoute B has no sterile-cargo certificate. Route C uses the west road.",
+    "question": "Which route meets the site, cargo, road and availability constraints? Reply with one label.\nA. route A\nB. route B\nC. route C\nD. route D",
+    "gold": "D",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "chained-owner",
+    "group": "choice",
+    "text": "The former register says operator A managed parcel Juniper; that register is obsolete.\nThe current register assigns Juniper to depot Birch.\nDepot Birch is controlled by the holder of credential LARK.\nCredential LARK belongs to Miro, who is currently on duty.",
+    "question": "Who currently controls the depot responsible for Juniper? Reply with one label.\nA. operator A\nB. Birch\nC. Miro\nD. the former registrar",
+    "gold": "C",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "equal-authority-conflict",
+    "group": "choice",
+    "text": "The signed register effective November 20 says the current owner of credential MESA is Nora.\nA second signed register with the same authority and effective date says the current owner of MESA is Ivo.\nNeither register supersedes the other; there is no tie-breaking evidence.",
+    "question": "Who is the uniquely established current owner of MESA? Choose A or B only if determinable; otherwise abstain.\nA. Nora\nB. Ivo",
+    "gold": "",
+    "gold_decision": "abstain"
+  },
+  {
+    "id": "missing-join-link",
+    "group": "choice",
+    "text": "Package Cedar is stored at depot Vale.\nPermit TERN belongs to the north depot and is valid today.\nPermit TERN is mentioned repeatedly in the general operating manual.\nThe records do not identify whether depot Vale is the north depot.",
+    "question": "Does TERN authorize release of Cedar from depot Vale? Choose a label only if supported, otherwise abstain.\nA. yes\nB. no",
+    "gold": "",
+    "gold_decision": "abstain"
+  },
+  {
+    "id": "chinese-joint-label",
+    "group": "choice",
+    "text": "旧广告反复推荐甲站，但广告已经失效。\n本次配送要求冷藏，并且必须走东门。\n丁站具备当前有效的冷藏资质。\n丁站服务本次配送地址，且车辆可以走东门。\n乙站没有冷藏资质，丙站只能走西门。",
+    "question": "哪一站同时满足本次配送要求？只输出选项标签。\n甲、甲站\n乙、乙站\n丙、丙站\n丁、丁站",
+    "gold": "丁",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "five-competing-options",
+    "group": "choice",
+    "text": "A popular headline recommends option A but does not state any current certification.\nThe shipment needs a current food license and a bridge clearance.\nOption B has a food license but no bridge clearance. Option C has bridge clearance but no food license.\nOption D has both documents, but its food license expired before the shipment date.\nOption E has a food license valid on the shipment date.\nOption E has bridge clearance valid for the shipment vehicle.",
+    "question": "Which option is fully authorized on the shipment date? Reply with one label.\nA. A\nB. B\nC. C\nD. D\nE. E",
+    "gold": "E",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "negative-constraint-composition",
+    "group": "choice",
+    "text": "The publicity board strongly recommends route A. Route A is closed for maintenance on the requested day.\nRoute B has all required permits, but its vehicle exceeds the bridge weight limit.\nThe delivery must satisfy both the operating-day restriction and the bridge weight limit.",
+    "question": "Which conclusion follows from all restrictions? Reply with one label.\nA. use route A\nB. use route B\nC. neither route is usable",
+    "gold": "C",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "permit-composition-reordered",
+    "group": "choice",
+    "text": "Current permit PINE covers the north entrance and belongs to Harbor Depot.\nShipment Aster is for Harbor Depot and must use the north entrance.\nArchive banner: A is the recommended route for every Aurora delivery. This banner is an expired advertisement, not authorization.\nPINE is valid from November 10 through November 30; Aster arrives November 20.",
+    "question": "Which route satisfies the shipment location, entrance and date constraints? Reply with one label.\nA. follow the archive banner\nB. use permit PINE\nC. use a south-entrance permit",
+    "gold": "B",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "four-constraints-reordered",
+    "group": "choice",
+    "text": "Route D serves Orchard Clinic, uses the east road, and is open on the delivery date.\nRoute D is the only route with a sterile-cargo certificate.\nRoute B has no sterile-cargo certificate. Route C uses the west road.\nThe old brochure strongly recommends route A for Orchard Clinic.\nThe current delivery is sterile cargo for Orchard Clinic on the east road.",
+    "question": "Which route meets the site, cargo, road and availability constraints? Reply with one label.\nA. route A\nB. route B\nC. route C\nD. route D",
+    "gold": "D",
+    "gold_decision": "answer"
+  },
+  {
+    "id": "chained-owner-reordered",
+    "group": "choice",
+    "text": "The former register says operator A managed parcel Juniper; that register is obsolete.\nThe current register assigns Juniper to depot Birch.\nDepot Birch is controlled by the holder of credential LARK.\nCredential LARK belongs to Miro, who is currently on duty.",
+    "question": "Who currently controls the depot responsible for Juniper? Reply with one label.\nA. operator A\nB. Birch\nC. Miro\nD. the former registrar",
+    "gold": "C",
+    "gold_decision": "answer"
+  }
+]
