@@ -3,7 +3,6 @@
 from functools import partial
 from http.client import HTTPException
 import json
-import os
 import re
 
 from valhalla_server.model_binding import complete as bound_complete, current as bound_model
@@ -114,14 +113,6 @@ def prioritize_write_pool(candidates, *, winner_indexes=None, exclude_indexes=No
     return ordered
 
 
-_STRUCTURE_STOPWORDS = frozenset({
-    "according", "answer", "above", "document", "explanation", "find", "from",
-    "list", "mentioned", "number", "only", "provide", "question", "required",
-    "special", "text", "that", "the", "this", "value", "variables", "what",
-    "which", "with", "words", "would", "your",
-})
-
-
 def _task_question(row, question):
     """Use the Fate-recovered embedded ask when the caller wrapped it."""
     if isinstance(row, dict):
@@ -129,13 +120,6 @@ def _task_question(row, question):
         if isinstance(field, dict) and isinstance(field.get("query"), str) and field["query"].strip():
             return field["query"].strip()
     return question
-
-
-def _structure_anchor_terms(query):
-    """Rarest-looking anchors of the assigned query, longest first."""
-    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,}", (query or "").casefold())
-    unique = {token for token in tokens if token not in _STRUCTURE_STOPWORDS}
-    return sorted(unique, key=lambda token: (-len(token), token))
 
 
 def _structure_signal_text(row, index, text):
@@ -151,34 +135,13 @@ def _structure_signal_text(row, index, text):
     ]
     if not candidates:
         return text
-    natural = os.environ.get("VALHALLA_STRUCTURE_NATURAL", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
-    if natural:
-        best = max(candidates, key=lambda signal: (
-            signal.get("energy", signal.get("score", 0.0)),
-            signal.get("score", 0.0),
-            -signal.get("id", 0),
-        ))
-        snippet = best.get("text") or best.get("text_preview") or ""
-        return snippet[:2400] or text
-    best = max(candidates, key=lambda signal: (signal.get("score", 0.0), -signal.get("id", 0)))
-    for anchor in _structure_anchor_terms(field.get("query") or ""):
-        hits = [
-            signal for signal in candidates
-            if anchor in (signal.get("text") or "").casefold()
-        ]
-        if hits:
-            best = max(hits, key=lambda signal: (signal.get("score", 0.0), -signal.get("id", 0)))
-            snippet = best.get("text") or best.get("text_preview") or ""
-            position = snippet.casefold().find(anchor)
-            if snippet and position >= 0:
-                start = max(0, position - 400)
-                end = min(len(snippet), position + len(anchor) + 800)
-                return snippet[start:end]
-            return snippet or text
+    best = max(candidates, key=lambda signal: (
+        signal.get("energy", signal.get("score", 0.0)),
+        signal.get("score", 0.0),
+        -signal.get("id", 0),
+    ))
     snippet = best.get("text") or best.get("text_preview") or ""
-    return snippet or text
+    return snippet[:2400] or text
 
 
 def candidate_pool(row, session, corpus, responses, primary, *, field_first=False, include_indexes=None,
