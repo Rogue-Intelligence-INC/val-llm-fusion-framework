@@ -75,6 +75,15 @@ _COMPLEMENT_OVERLAP = 0.75
 _WINDOW_LIMIT = 8
 # Function words can be "exclusive" to one option purely by chance. They carry
 # no claim identity and must not become anchors, even through synonym expansion.
+# Short option identities need a compound anchor rather than a bare digit:
+# "3 years later" -> "3years", "1243" -> "1243". Bare line numbers stay out.
+_UNIT_NUMERIC = re.compile(
+    r"(?<!\w)(\d{1,3})[\s-]*(years?|months?|days?|weeks?|hours?|minutes?|"
+    r"seconds?|times?|年|月|日|周|小时|分钟|秒|次)(?!\w)",
+    re.I,
+)
+_PURE_NUMBER = re.compile(r"(?<!\w)\d{2,}(?!\w)")
+
 _ANCHOR_STOPWORDS = frozenset({
     "about", "above", "after", "again", "against", "all", "also", "any",
     "because", "been", "before", "being", "between", "both", "can", "could",
@@ -96,10 +105,19 @@ def enabled() -> bool:
 
 
 def _tokens(text: str) -> set[str]:
-    return {
-        token for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,}", (text or "").casefold())
+    low = (text or "").casefold()
+    tokens = {
+        token for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,}", low)
         if token not in _STOPWORDS
     }
+    # Number+unit compounds distinguish "3 years" from "5 years" without
+    # treating every bare digit in a long document as an option anchor.
+    for match in _UNIT_NUMERIC.finditer(low):
+        tokens.add(match.group(1) + match.group(2))
+    # Pure option ids such as "1243" or "1342" stay distinct as whole tokens.
+    for match in _PURE_NUMBER.finditer(low):
+        tokens.add(match.group(0))
+    return tokens
 
 
 def _expanded_terms(text: str) -> dict[str, float]:
@@ -203,6 +221,13 @@ def _anchor_mass(row_tokens: set[str], anchors: dict[str, float],
     for token in sorted(row_tokens):
         if token in _ANCHOR_STOPWORDS:
             continue
+        # Numeric identities differ by one digit; fuzzy similarity would merge
+        # "3years" into "5years" (or Q-ids into each other). Exact match only.
+        if any(char.isdigit() for char in token) or any(
+            any(char.isdigit() for char in term) for term in anchors
+        ):
+            if token not in anchors:
+                continue
         if len(token) < 5 or token in anchors or any(
             len(term) >= 5 and SequenceMatcher(None, token, term).ratio() >= _SOFT_ANCHOR_RATIO
             for term in anchors

@@ -5,6 +5,7 @@ from http.client import HTTPException
 import json
 import re
 
+from valhalla_server import prompt_budget
 from valhalla_server.model_binding import complete as bound_complete, current as bound_model
 
 from valhalla_server.fate_field import finite
@@ -26,6 +27,8 @@ INCLUDE_PRIORITY_METHODS = frozenset({
     "multi_strength_signal",
 })
 CANDIDATE_LIMIT_WITH_INCLUDES = 20
+# Re-exported for callers/tests; the shared module owns the env override.
+JUDGE_TOKEN_BUDGET = prompt_budget.JUDGE_TOKEN_BUDGET
 SYSTEM = """You select evidence for an answer. The user message is a JSON record.
 Use its question as the task. The primary may be an extracted passage, not a final answer.
 Identify every fact the question requests. Check the exact entity, attribute, scope and edition in the supplied candidates.
@@ -238,25 +241,28 @@ def candidate_pool(row, session, corpus, responses, primary, *, field_first=Fals
     return pool
 
 
-def _canonical_prompt(question, primary, candidates, *, preserve_order=False):
-    # Default: membership-only canonical order for stable judging.
-    # Write pools that already carry winner-signal priority keep that order.
+def _judge_record(question, primary, candidates, *, preserve_order=False):
+    # Default: membership-only canonical order for stable judging. Write pools
+    # that already carry winner-signal priority keep their order.
     if preserve_order:
         ordered = list(candidates or [])
     else:
         ordered = sorted(candidates, key=lambda item: (item["text"].casefold(), item["text"]))
     by_prompt_id = {index: item["id"] for index, item in enumerate(ordered)}
+    # question + primary are capped at 4000 chars each; reserve that plus JSON.
+    per_candidate_chars = prompt_budget.item_chars(len(ordered), reserved_chars=8000)
 
-    def _safe_text(raw):
-        text = raw if isinstance(raw, str) else str(raw or "")
-        if len(text) <= 8000:
-            return text
-        return text[:4000] + "\n...[middle omitted]...\n" + text[-4000:]
-
-    record = {"question": question, "primary": primary.get("answer"),
-              "candidates": [{"id": index, "text": _safe_text(item["text"])}
-                             for index, item in enumerate(ordered)]}
+    record = {
+        "question": prompt_budget.safe_text(question, 4000),
+        "primary": prompt_budget.safe_text((primary or {}).get("answer"), 4000),
+        "candidates": [{"id": index, "text": prompt_budget.safe_text(item["text"], per_candidate_chars)}
+                       for index, item in enumerate(ordered)],
+    }
     return record, by_prompt_id
+
+
+def _canonical_prompt(question, primary, candidates, *, preserve_order=False):
+    return _judge_record(question, primary, candidates, preserve_order=preserve_order)
 
 
 def _local_request(record, *, policy, system, schema, max_tokens):
@@ -291,8 +297,7 @@ def local_judge(question, primary, candidates, *, canonical=False):
     if canonical:
         record, mapping = _canonical_prompt(question, primary, candidates)
     else:
-        record = {"question": question, "primary": primary.get("answer"),
-                  "candidates": [{"id": item["id"], "text": item["text"]} for item in candidates]}
+        record, _ = _judge_record(question, primary, candidates, preserve_order=True)
     proposal = _local_request(record, policy=POLICY, system=SYSTEM, schema=SCHEMA, max_tokens=80)
     return _remap_sources(proposal, mapping) if canonical else proposal
 

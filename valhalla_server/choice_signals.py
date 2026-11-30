@@ -29,6 +29,8 @@ import os
 import re
 from typing import Any
 
+from valhalla_server import prompt_budget
+
 JOINT_STRENGTHEN_ENV = "VALHALLA_TEST_JOINT_SIGNAL_STRENGTHEN"
 JOINT_STRENGTHEN_THRESHOLD = 0.35
 JOINT_STRENGTHEN_INDEX_CAP = 8
@@ -38,6 +40,27 @@ SELECTION_EXPLAIN_MAX_TOKENS = 256
 SELECTION_EXPLAIN_TIMEOUT = 60.0
 # Cap process evidence so JSON signals fit; full corpus still goes to Fate field.
 LLM_PROCESS_EVIDENCE_CAP = 24
+
+
+def _bounded_judge_texts(question, option_texts, line_count, *, extra_chars=0):
+    """Cap bound-judge text while keeping option ids and line ids untouched.
+
+    The Fate field still sees the full corpus. Only the bound-model JSON payload
+    is made context-safe; no score, winner, label or answer is changed here.
+    """
+    question_text = prompt_budget.safe_text(question, 4000)
+    texts = option_texts if isinstance(option_texts, dict) else {}
+    option_cap = prompt_budget.item_chars(
+        len(texts), reserved_chars=len(question_text) + 4000 + int(extra_chars),
+    )
+    bounded_options = {
+        str(label): prompt_budget.safe_text(value, option_cap)
+        for label, value in texts.items()
+    }
+    reserved = len(question_text) + sum(len(value) for value in bounded_options.values()) + int(extra_chars)
+    line_cap = prompt_budget.item_chars(line_count, reserved_chars=reserved + 2000)
+    return question_text, bounded_options, line_cap
+
 
 _LATIN = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _STEMS = "甲乙丙丁戊己庚辛壬癸"
@@ -1623,11 +1646,14 @@ def probe_evidence_by_fate_similarity(
 
 def build_choice_probe_messages(question: str, options: dict[str, Any], corpus, responses=None) -> list[dict[str, str]]:
     evidence = probe_evidence_by_fate_similarity(question, options, corpus, responses)
+    detected = list(options.get("options") or [])
+    question_text, bounded_options, line_cap = _bounded_judge_texts(
+        question, options.get("option_texts") or {}, min(len(evidence), LLM_PROCESS_EVIDENCE_CAP),
+    )
     excerpt = [
-        {"id": item["index"], "text": item["text"]}
+        {"id": item["index"], "text": prompt_budget.safe_text(item["text"], line_cap)}
         for item in evidence[:LLM_PROCESS_EVIDENCE_CAP]
     ]
-    detected = list(options.get("options") or [])
     system = (
         "You emit selection **signals** for a detected choice / generic-selection "
         "item before signalization. Do NOT decide or lock the final answer. "
@@ -1642,9 +1668,9 @@ def build_choice_probe_messages(question: str, options: dict[str, Any], corpus, 
     user = {
         "phase": "llm_process_signals_before_signalize",
         "role": "signal_emit_only",
-        "question": question,
+        "question": question_text,
         "detected_options": detected,
-        "detected_option_texts": options.get("option_texts") or {},
+        "detected_option_texts": bounded_options,
         "evidence_lines": excerpt,
         # Type-only keys — never put English prose samples here (models copy them).
         "return": {
@@ -1684,6 +1710,9 @@ def build_answer_set_process_messages(
     }
     members = list((answer_set or {}).get("member_indexes") or [])
     labels = list(options.get("options") or [])
+    question_text, bounded_options, line_cap = _bounded_judge_texts(
+        question, options.get("option_texts") or {}, LLM_PROCESS_EVIDENCE_CAP,
+    )
     # Signal feed only — never dump the full corpus (over-window safe).
     evidence = probe_evidence_by_fate_similarity(question, options, corpus, responses)
     by_index = {int(item["index"]): item for item in evidence if type(item.get("index")) is int}
@@ -1694,7 +1723,8 @@ def build_answer_set_process_messages(
             continue
         row = by_index.get(index)
         if row:
-            feed.append({"id": index, "text": row.get("text"), "score": row.get("score"), "via": "fate_member"})
+            feed.append({"id": index, "text": prompt_budget.safe_text(row.get("text"), line_cap),
+                         "score": row.get("score"), "via": "fate_member"})
             seen.add(index)
     for item in evidence:
         index = item.get("index")
@@ -1702,7 +1732,7 @@ def build_answer_set_process_messages(
             continue
         feed.append({
             "id": index,
-            "text": item.get("text"),
+            "text": prompt_budget.safe_text(item.get("text"), line_cap),
             "score": item.get("score"),
             "via": "fate_signal",
         })
@@ -1719,8 +1749,8 @@ def build_answer_set_process_messages(
         "options may be []. Reply JSON only."
     )
     user = {
-        "ask_unit": whole_ask_unit(question),
-        "question": question,
+        "ask_unit": question_text,
+        "question": question_text,
         "fate_answer_set": {
             "set_kind": set_kind,
             "confidence": (answer_set or {}).get("confidence"),
@@ -1731,7 +1761,7 @@ def build_answer_set_process_messages(
         },
         "option_seed": {
             "labels": labels,
-            "texts": dict(options.get("option_texts") or {}),
+            "texts": bounded_options,
             "scheme": options.get("scheme"),
         },
         "fate_option_strengths": fate_signals,
@@ -1954,7 +1984,14 @@ def run_selection_why_explain(
     if complete is None or not label:
         return ""
     options = options if isinstance(options, dict) else {}
-    body = dict(options.get("option_texts") or {}).get(str(label).strip()) or ""
+    option_map = dict(options.get("option_texts") or {})
+    selected_id = str(label).strip()
+    body = option_map.get(selected_id) or ""
+    question_text, bounded_options, line_cap = _bounded_judge_texts(
+        question, option_map, min(len(evidence_lines or []), LLM_PROCESS_EVIDENCE_CAP),
+        extra_chars=len(body),
+    )
+    selected_text = bounded_options.get(selected_id) or prompt_budget.safe_text(body, 4000)
     excerpt = []
     for item in evidence_lines or []:
         if not isinstance(item, dict):
@@ -1962,19 +1999,19 @@ def run_selection_why_explain(
         index = item.get("id", item.get("index"))
         text = (item.get("text") or "").strip()
         if type(index) is int and text:
-            excerpt.append({"id": index, "text": text})
+            excerpt.append({"id": index, "text": prompt_budget.safe_text(text, line_cap)})
     system = (
         "The selected option id is already fixed. Briefly explain (1) why this option "
         "id is chosen among the detected options, and (2) why this answer follows from "
         "the evidence. Do not change the option id. Return only JSON."
     )
     user = {
-        "question": question,
-        "selected_option_id": str(label).strip(),
-        "selected_option_text": body,
+        "question": question_text,
+        "selected_option_id": selected_id,
+        "selected_option_text": selected_text,
         "detected_options": list(options.get("options") or []),
-        "detected_option_texts": options.get("option_texts") or {},
-        "evidence_lines": excerpt[:24],
+        "detected_option_texts": bounded_options,
+        "evidence_lines": excerpt[:LLM_PROCESS_EVIDENCE_CAP],
         "return": {"why_option": "string", "why_answer": "string"},
     }
     schema = {

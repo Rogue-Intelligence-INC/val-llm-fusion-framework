@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from valhalla_server import evidence_completion as ec
+from valhalla_server import prompt_budget
 from valhalla_server.evidence_completion import _canonical_prompt, complete
 
 
@@ -134,4 +136,23 @@ class EvidenceCompletionTests(unittest.TestCase):
         self.assertEqual(result["reason"], "insufficient_or_conflicting_evidence")
         self.assertTrue(result["judge_called"])
         self.assertEqual({item["id"] for item in result["candidates"]}, {0, 1})
+
+    def test_noncanonical_judge_prompt_is_context_bounded(self):
+        seen = {}
+        with patch.object(prompt_budget, "JUDGE_TOKEN_BUDGET", 4):
+            def fake_request(record, **_kwargs):
+                seen["record"] = record
+                return {"decision": "abstain", "sources": []}
+
+            with patch.object(ec, "_local_request", fake_request):
+                proposal = ec.local_judge(
+                    "Q" * 9000, {"answer": "A" * 9000},
+                    [{"id": 17, "text": "L" * 9000}],
+                )
+        record = seen["record"]
+        self.assertEqual(proposal["decision"], "abstain")
+        self.assertLessEqual(len(record["question"]), 4000)
+        self.assertLessEqual(len(record["primary"]), 4000)
+        self.assertIn(prompt_budget.OMISSION_MARKER.strip(), record["candidates"][0]["text"])
+        self.assertLessEqual(len(record["candidates"][0]["text"]), prompt_budget.MIN_ITEM_CHARS)
 

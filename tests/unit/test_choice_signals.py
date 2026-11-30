@@ -441,6 +441,28 @@ class JointSignalTests(unittest.TestCase):
         excerpt_by_id = {item["id"]: item["text"] for item in user["evidence_lines"]}
         self.assertEqual(excerpt_by_id[2], long_body)
 
+    def test_process_messages_bound_long_signal_feed(self):
+        long_body = ("maternity leave for women alone. " * 400).strip()
+        options = {
+            "options": ["B", "D"],
+            "scheme": "latin",
+            "option_texts": {"B": "sex discrimination", "D": "maternity leave"},
+        }
+        with mock.patch.object(cs.prompt_budget, "JUDGE_TOKEN_BUDGET", 4):
+            messages = cs.build_answer_set_process_messages(
+                "Which claim matches the brief?",
+                {"set_kind": "discrete_options", "member_indexes": []},
+                options,
+                [long_body],
+                responses={0: 3.0},
+            )
+        user = json.loads(messages[1]["content"])
+        self.assertTrue(user["fate_signal_feed"])
+        text = user["fate_signal_feed"][0]["text"]
+        self.assertLessEqual(len(text), cs.prompt_budget.MIN_ITEM_CHARS)
+        self.assertIn(cs.prompt_budget.OMISSION_MARKER.strip(), text)
+        self.assertLessEqual(len(user["question"]), 4000)
+
     def test_flag_is_off_by_default(self):
         os.environ.pop(cs.JOINT_STRENGTHEN_ENV, None)
         self.assertFalse(cs.joint_signal_strengthen_enabled())
@@ -564,6 +586,31 @@ class SelectionLlmProcessAndFinalizeTests(unittest.TestCase):
         self.assertEqual(fin["reason"], "not_required_to_answer")
         self.assertFalse(fin["corrected"])
         self.assertFalse(fin["explained"])
+
+    def test_selection_explain_prompt_is_context_bounded(self):
+        seen = {}
+
+        class _Explain:
+            text = json.dumps({"why_option": "C matches.", "why_answer": "The brief names C."})
+            model = "mock"
+
+        def complete(messages, **_kwargs):
+            seen["messages"] = messages
+            return _Explain()
+
+        with mock.patch.object(cs.prompt_budget, "JUDGE_TOKEN_BUDGET", 4):
+            result = cs.run_selection_why_explain(
+                "Q" * 9000,
+                "C",
+                self._options(),
+                [{"id": 0, "text": "E" * 9000}],
+                complete=complete,
+            )
+        user = json.loads(seen["messages"][1]["content"])
+        self.assertTrue(result.startswith("Why this option (C):"))
+        self.assertLessEqual(len(user["question"]), 4000)
+        self.assertLessEqual(len(user["evidence_lines"][0]["text"]), cs.prompt_budget.MIN_ITEM_CHARS)
+        self.assertIn(cs.prompt_budget.OMISSION_MARKER.strip(), user["evidence_lines"][0]["text"])
 
 
 class OfficialDecisionGateTests(unittest.TestCase):
@@ -745,6 +792,61 @@ class FieldNativeContrastTests(unittest.TestCase):
         self.assertEqual(report["scores"]["B"], 0.0)
         anchors = {anchor for window in report["basins"]["A"]["windows"] for anchor in window["anchors"]}
         self.assertTrue({"lake", "freezing"} & anchors)
+
+    def test_short_number_units_form_exclusive_anchors(self):
+        from valhalla_server import field_retrieval
+
+        field = self._field(
+            "this is not true for the 3 years later estimate in the record.",
+            "the 3 years later estimate, rather than any earlier one, is shown.",
+        )
+        pairs = [("A", "3 years later"), ("B", "5 years later")]
+        report = field_retrieval.contrast_field(field, pairs)
+        self.assertGreater(report["scores"]["A"], 0.0)
+        self.assertEqual(report["scores"]["B"], 0.0)
+        anchors = {anchor for window in report["basins"]["A"]["windows"] for anchor in window["anchors"]}
+        self.assertIn("3years", anchors)
+        self.assertNotIn("5years", anchors)
+
+    def test_pure_numeric_sequences_form_anchors(self):
+        from valhalla_server import field_retrieval
+
+        field = self._field(
+            "the requested order 1243 is not true for this narrative list.",
+            "1243 rather than 2341 matches the requested order in the list.",
+        )
+        pairs = [("A", "1243"), ("B", "2341")]
+        report = field_retrieval.contrast_field(field, pairs)
+        self.assertGreater(report["scores"]["A"], 0.0)
+        self.assertEqual(report["scores"]["B"], 0.0)
+
+    def test_bare_line_numbers_do_not_become_option_anchors(self):
+        from valhalla_server import field_retrieval
+
+        field = self._field(
+            "line 3 contains a weather report about unrelated cities.",
+            "3 records were counted in the appendix, not true for options here.",
+        )
+        pairs = [("A", "3 years later"), ("B", "5 years later")]
+        report = field_retrieval.contrast_field(field, pairs)
+        self.assertEqual(report["scores"]["A"], 0.0)
+        self.assertEqual(report["scores"]["B"], 0.0)
+
+    def test_numeric_ids_do_not_fuzzy_merge_into_neighbours(self):
+        from valhalla_server import field_retrieval
+
+        field = self._field(
+            "entity q8870414 is not true for the other member list.",
+            "entity q8870414 rather than q319810 appears in the member list.",
+        )
+        pairs = [
+            ("A", "Q319810"), ("B", "Q8870414"),
+            ("C", "Q443019"), ("D", "Q999111"),
+        ]
+        report = field_retrieval.contrast_field(field, pairs)
+        self.assertGreater(report["scores"]["B"], 0.0)
+        self.assertEqual(report["scores"]["A"], 0.0)
+        self.assertEqual(report["scores"]["D"], 0.0)
 
     def test_fuzzy_domination_averted_admits_single_strong_window(self):
         from valhalla_server import field_retrieval
