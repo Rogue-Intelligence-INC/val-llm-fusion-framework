@@ -1,4 +1,4 @@
-"""Dynamic signal paging: pure index, sidecar, and opt-in integration guards."""
+"""Dynamic signal paging: pure index, sidecar, and default-on integration guards."""
 from __future__ import annotations
 
 import os
@@ -22,6 +22,43 @@ def _unit(uid: int, text: str, line: int | None = None) -> dict:
         "signal_id": f"sig-{uid}",
         "text": text,
     }
+
+
+class PagingFlagTests(unittest.TestCase):
+    def test_paging_is_default_on_with_explicit_fallback(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(structure_signal_field._paging_enabled())
+        with mock.patch.dict(
+            os.environ, {"VALHALLA_DYNAMIC_SIGNAL_PAGING": "1"}, clear=True
+        ):
+            self.assertTrue(structure_signal_field._paging_enabled())
+        for raw in ("0", "false", "no", "off"):
+            with mock.patch.dict(
+                os.environ, {"VALHALLA_DYNAMIC_SIGNAL_PAGING": raw}, clear=True
+            ):
+                self.assertFalse(structure_signal_field._paging_enabled())
+
+    def test_single_page_skips_nominator(self):
+        corpus = ["alpha line", "beta line"]
+        token_count = lambda value: max(1, (len(value) + 3) // 4)
+
+        def assign(_query, batch):
+            return ({unit["id"]: 5.0 for unit in batch}, {"ok": True})
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(structure_signal_field.model_binding, "token_count",
+                               token_count), \
+             mock.patch.object(structure_signal_field, "_assign_batch",
+                               side_effect=assign), \
+             mock.patch.object(SignalStore, "nominate",
+                               side_effect=AssertionError("nominator must stay idle")):
+            result = structure_signal_field._paged_assign(
+                "alpha question", corpus, pairs=[], sidecar=None
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(result["pages"], 1)
+        self.assertEqual(result["loaded"], [0, 1])
+        self.assertEqual(result["scores"], {0: 5.0, 1: 5.0})
 
 
 class SignalStoreTests(unittest.TestCase):

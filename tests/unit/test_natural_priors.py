@@ -82,7 +82,9 @@ class FieldEnergyTests(unittest.TestCase):
             {"answer": "PR-318"}, {"ok": True}
         )
         token_count = mock.Mock(side_effect=lambda text: max(1, (len(text) + 3) // 4))
-        with mock.patch.dict(os.environ, {}, clear=True), \
+        with mock.patch.dict(
+            os.environ, {"VALHALLA_DYNAMIC_SIGNAL_PAGING": "0"}, clear=True
+        ), \
              mock.patch.object(structure_signal_field, "_enabled", return_value=True), \
              mock.patch.object(structure_signal_field.model_binding, "token_count",
                                token_count), \

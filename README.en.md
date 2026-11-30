@@ -47,11 +47,12 @@ fresh end-to-end replay with **2/2 choice** and **2/2 NIAH**
 (`output/choice-generalized-verify-20261130`). Trilingual details:
 [`docs/releases/choice-field-basin-generalization-20261130.md`](docs/releases/choice-field-basin-generalization-20261130.md).
 
-**Signal-first dynamic paging (2026-11-30, opt-in).** Set
-`VALHALLA_DYNAMIC_SIGNAL_PAGING=1` to load signal units by field gravity,
-cut long lines with the bound tokenizer, and reuse assigned signals from a
-session sidecar. The default stays on the full read and the winner / NIAH
-gates are unchanged. Related env vars: `VALHALLA_SIGNAL_PAGE_SIZE`
+**Signal-first dynamic paging (2026-11-30, default on).** Signal units are
+loaded by field gravity, long lines are cut with the bound tokenizer, assigned
+signals are reused from a session sidecar, and single-page corpora skip the
+nominator. Explicit `VALHALLA_DYNAMIC_SIGNAL_PAGING=0/false/no/off` falls back
+to the full read without injecting `signal_paging`; the winner / NIAH gates
+are unchanged. Related env vars: `VALHALLA_SIGNAL_PAGE_SIZE`
 (default 12), `VALHALLA_SIGNAL_MAX_PAGES` (default 8), and
 `VALHALLA_STRUCTURE_UNIT_TOKENS` (default `PROMPT_TOKEN_BUDGET // 2`,
 clamped to 256..900). Details:

@@ -1,7 +1,7 @@
 # 信号主体动态分页 / Signal-first dynamic paging / シグナル主体の動的ページング
 
 日期 / Date / 日付：2026-11-30
-模式：natural structure field（默认主链路；分页默认关闭）
+模式：natural structure field（默认主链路；分页默认开启，显式 falsy 回退全量读取）
 
 ---
 
@@ -24,7 +24,7 @@
    - 模块不调用模型、不写 `best` / `winner` / `answer`，只返回下一步要加载的 unit id。
 
 2. **可选分页链路**
-   - `VALHALLA_DYNAMIC_SIGNAL_PAGING=1` 才启用；默认保持原来的全量读取与字符切窗。
+   - 默认启用；显式 `VALHALLA_DYNAMIC_SIGNAL_PAGING=0/false/no/off` 才回退到全量读取与字符切窗。
    - `VALHALLA_SIGNAL_PAGE_SIZE`（默认 12）、`VALHALLA_SIGNAL_MAX_PAGES`（默认 8）控制每页数量和总页数。
    - 每页仍走原来的 `_assign_batch` / Fate 赋值；只有已加载 unit 进入场计算与约束形成，
      未加载文本不会经 retrieval prior / anchor 复活。
@@ -54,7 +54,7 @@
 - **单测**：`python -m unittest discover -s tests/unit -t . -q` → 371/371 OK。新增
   `tests/unit/test_signal_store.py` 17/17：索引序列化与 corpus 变更失效、exact-id
   首屏、裸行号不做锚点、choice 互补侧提名、store 不持有 answer/winner、token 切窗与
-  预算夹紧、默认字符窗不调用 tokenizer、sidecar 租户隔离/drop/旧库迁移、opt-in 只评分
+  预算夹紧、默认字符窗不调用 tokenizer、sidecar 租户隔离/drop/旧库迁移、默认开启只评分
   loaded units、未加载 unit 不成 winner、同会话复用、多问题缓存保留、分页失败回退
   全量读取、默认全量读取不变、sidecar 参数转发。
 
@@ -100,9 +100,9 @@ carry field gravity.
    - The module never calls the model and never writes `best`, `winner` or
      `answer`; it only returns unit ids for the next batch.
 
-2. **Opt-in paging path**
-   - Enabled only by `VALHALLA_DYNAMIC_SIGNAL_PAGING=1`; the default keeps the
-     old full read and char windows.
+2. **Default-on paging path**
+   - Enabled by default; only explicit `VALHALLA_DYNAMIC_SIGNAL_PAGING=0/false/no/off`
+     falls back to the old full read and char windows.
    - `VALHALLA_SIGNAL_PAGE_SIZE` (default 12) and
      `VALHALLA_SIGNAL_MAX_PAGES` (default 8) bound the work.
    - Every page still uses the ordinary `_assign_batch` / Fate assignment.
@@ -145,7 +145,7 @@ carry field gravity.
   invalidation, exact-id first page, bare line number is not an anchor, complementary
   choice candidate, no answer / winner state in the store, token windows and budget
   clamp, default char windows without tokenizer, sidecar tenant isolation / drop /
-  legacy migration, opt-in loads only scored units, unloaded units cannot win,
+  legacy migration, default-on loads only scored units, unloaded units cannot win,
   second-turn reuse, multi-question cache retention, paging failure falls back to
   the full read, unchanged default full read, sidecar argument forwarding.
 - **Same-model end-to-end comparison** (qwen2.5-0.5b on port 18083, launched with
@@ -193,9 +193,9 @@ carry field gravity.
    - モデルを呼ばず、`best` / `winner` / `answer` も書きません。次に読む
      unit id だけを返します。
 
-2. **オプトインのページング経路**
-   - `VALHALLA_DYNAMIC_SIGNAL_PAGING=1` のときだけ有効。既定は旧来の
-     全量読み込みと文字ウィンドウです。
+2. **既定で有効なページング経路**
+   - 既定で有効。明示的な `VALHALLA_DYNAMIC_SIGNAL_PAGING=0/false/no/off` のときだけ
+     旧来の全量読み込みと文字ウィンドウへ戻ります。
    - `VALHALLA_SIGNAL_PAGE_SIZE`（既定 12）と
      `VALHALLA_SIGNAL_MAX_PAGES`（既定 8）で作業量を制限します。
    - 各ページは従来の `_assign_batch` / Fate 割り当てを使います。場計算と制約形成に
@@ -234,7 +234,7 @@ carry field gravity.
   無効化、exact-id 最優先、裸の行番号はアンカーにしない、choice の互补側候補、
   store に answer/winner を持たないこと、token 分割と予算のクランプ、既定の文字
   ウィンドウでは tokenizer を呼ばないこと、sidecar のテナント分離/drop/旧 DB 移行、
-  opt-in で loaded unit のみ採点、未読 unit は winner にならない、同一セッションで
+  既定有効で loaded unit のみ採点、未読 unit は winner にならない、同一セッションで
   再利用、複数質問のキャッシュ保持、ページング失敗時の全量読み込みフォールバック、
   既定の全量読み込み不変、sidecar 引数転送。
 

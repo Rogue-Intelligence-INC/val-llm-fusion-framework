@@ -14,7 +14,7 @@
 3. **场能量只来自 Fate score**：`_apply_natural_constraint()` 不再加入 retrieval rank、anchor bonus、answer-window 或问题措辞。问题点名的稀有实体只作为结构 eligibility（排除 echoed question），不改变能量；retrieval / anchor / contrast 仅作证据选择。
 4. **统一 readout 闸门**：`_field_readout()` 只接受严格正优势（winner energy > 0、winner > runner、gap > 0）；取消 `What is` 单值路由和 `>=1.5 / >=0.2 / >=0.2` 固定阈值；不满足时统一 `no_strict_field_dominance` abstain。
 5. **choice / NIAH 不变量**：flat / `position_monotonic_fate_equation` 不直接成 winner；choice 保持单次 comparative 赋值，不做逐选项独立 entailment；NIAH exact-id / near-name abstain 闸门未放宽；补强不写 winner / label / answer。
-6. **动态分页保持 opt-in**：未设置 `VALHALLA_DYNAMIC_SIGNAL_PAGING` 时仍全量读取且不注入 `signal_paging`；显式 `0/false/no/off` 可回退。`VALHALLA_SIGNAL_PAGE_SIZE=12`、`VALHALLA_SIGNAL_MAX_PAGES=8`、`VALHALLA_STRUCTURE_UNIT_TOKENS=max(256, min(900, PROMPT_TOKEN_BUDGET // 2))`，显式配置夹紧到 256..900；sidecar 仍按 corpus fingerprint / query hash / 租户隔离并在 session drop 时清理。
+6. **动态分页默认开启**：未设置或空值时按场重力分页；显式 `VALHALLA_DYNAMIC_SIGNAL_PAGING=0/false/no/off` 才回退全量读取且不注入 `signal_paging`。`VALHALLA_SIGNAL_PAGE_SIZE=12`、`VALHALLA_SIGNAL_MAX_PAGES=8`、`VALHALLA_STRUCTURE_UNIT_TOKENS=max(256, min(900, PROMPT_TOKEN_BUDGET // 2))`，显式配置夹紧到 256..900；sidecar 仍按 corpus fingerprint / query hash / 租户隔离并在 session drop 时清理。
 
 ### 验证
 
@@ -37,7 +37,7 @@
 3. **Energy is Fate score only.** `_apply_natural_constraint()` no longer adds retrieval rank, anchor bonus, answer-window search or question wording. A rare entity named by the question acts only as structural eligibility (echoed questions are excluded) and never changes energy; retrieval / anchor / contrast only select evidence.
 4. **One readout gate.** `_field_readout()` accepts only strict positive dominance: winner energy > 0, winner > runner, and gap > 0. The `What is` phrase route and fixed `>=1.5 / >=0.2 / >=0.2` thresholds are removed; every weak field abstains with `no_strict_field_dominance`.
 5. **Choice / NIAH invariants.** Flat / `position_monotonic_fate_equation` fields never become winners; choice keeps a single comparative assignment instead of per-option entailment; the NIAH exact-id / near-name abstain gate is unchanged; completion never writes winner / label / answer.
-6. **Dynamic paging remains opt-in.** Without `VALHALLA_DYNAMIC_SIGNAL_PAGING`, the full read remains default and no `signal_paging` metadata is injected; explicit `0/false/no/off` also falls back. Defaults: `VALHALLA_SIGNAL_PAGE_SIZE=12`, `VALHALLA_SIGNAL_MAX_PAGES=8`, `VALHALLA_STRUCTURE_UNIT_TOKENS=max(256, min(900, PROMPT_TOKEN_BUDGET // 2))`, with explicit values clamped to 256..900. Sidecars remain corpus-fingerprint bound, query-hash cached, tenant isolated, and dropped with the session.
+6. **Dynamic paging is default-on.** Unset or empty `VALHALLA_DYNAMIC_SIGNAL_PAGING` now pages by field gravity; only explicit `0/false/no/off` falls back to the full read without `signal_paging` metadata. Defaults: `VALHALLA_SIGNAL_PAGE_SIZE=12`, `VALHALLA_SIGNAL_MAX_PAGES=8`, `VALHALLA_STRUCTURE_UNIT_TOKENS=max(256, min(900, PROMPT_TOKEN_BUDGET // 2))`, with explicit values clamped to 256..900. Sidecars remain corpus-fingerprint bound, query-hash cached, tenant isolated, and dropped with the session.
 
 ### Verification
 
@@ -60,7 +60,7 @@
 3. **エネルギーは Fate スコアのみ。** `_apply_natural_constraint()` は retrieval rank、anchor bonus、answer-window、問題文の語句を加えません。問題が指名する稀有実体は構造的な eligibility だけで（質問のエコーは除外）、エネルギーを変えません。retrieval / anchor / contrast は証拠選択専用です。
 4. **readout ゲートを統一。** `_field_readout()` が受け付けるのは厳密正優位（winner > 0、winner > runner、gap > 0）だけです。`What is` 単値ルートと固定 `>=1.5 / >=0.2 / >=0.2` しきい値を廃し、弱い場はすべて `no_strict_field_dominance` で棄権します。
 5. **choice / NIAH の不変条件。** flat / `position_monotonic_fate_equation` は winner にならず、choice は選択肢ごとの独立 entailment ではなく単一回の比較割当を維持します。NIAH の exact-id / near-name ゲートは緩めていません。補强は winner / label / answer を書きません。
-6. **動的ページングは opt-in のまま。** `VALHALLA_DYNAMIC_SIGNAL_PAGING` 未設定時は全量読みが既定で、`signal_paging` メタデータも注入しません。明示的な `0/false/no/off` もフォールバックします。既定値は `VALHALLA_SIGNAL_PAGE_SIZE=12`、`VALHALLA_SIGNAL_MAX_PAGES=8`、`VALHALLA_STRUCTURE_UNIT_TOKENS=max(256, min(900, PROMPT_TOKEN_BUDGET // 2))` で、明示設定は 256..900 にクランプします。sidecar は corpus fingerprint / query hash / テナントで分離し、session drop で削除されます。
+6. **動的ページングは既定で有効。** `VALHALLA_DYNAMIC_SIGNAL_PAGING` 未設定または空の場合は場の重力でページングし、明示的な `0/false/no/off` のときだけ全量読みへ戻り `signal_paging` も注入しません。既定値は `VALHALLA_SIGNAL_PAGE_SIZE=12`、`VALHALLA_SIGNAL_MAX_PAGES=8`、`VALHALLA_STRUCTURE_UNIT_TOKENS=max(256, min(900, PROMPT_TOKEN_BUDGET // 2))` で、明示設定は 256..900 にクランプします。sidecar は corpus fingerprint / query hash / テナントで分離し、session drop で削除されます。
 
 ### 検証
 

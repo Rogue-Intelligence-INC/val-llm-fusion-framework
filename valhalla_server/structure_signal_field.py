@@ -116,8 +116,8 @@ def _window_chars() -> int:
 
 
 def _paging_enabled() -> bool:
-    """Dynamic signal paging is opt-in; the ordinary full read stays default."""
-    return feature_flags.enabled("VALHALLA_DYNAMIC_SIGNAL_PAGING", default=False)
+    """Dynamic signal paging is the default; explicit falsy values fall back."""
+    return feature_flags.enabled("VALHALLA_DYNAMIC_SIGNAL_PAGING", default=True)
 
 
 def _paging_config() -> dict[str, int]:
@@ -394,8 +394,15 @@ def _paged_assign(query: str, corpus, *, pairs: list[tuple[str, str]],
             query, corpus, units,
             window_kind="token" if _paging_enabled() else "chars",
         )
-    exact_indexes = fate_coverage.exact_identifier_source_indexes(query, corpus)
-    group_indexes = _structure_group_indexes(query, corpus)
+    # When the whole corpus already fits one page, skip the nominator and the
+    # connection scans: every unit is loaded anyway.
+    single_page = reuse is None and len(index.units) <= page_size
+    if reuse is not None or single_page:
+        exact_indexes: tuple[int, ...] = ()
+        group_indexes: tuple[int, ...] = ()
+    else:
+        exact_indexes = fate_coverage.exact_identifier_source_indexes(query, corpus)
+        group_indexes = _structure_group_indexes(query, corpus)
     scores: dict[int, float] = {}
     loaded: set[int] = set()
     traces: list[dict[str, Any]] = []
@@ -422,14 +429,18 @@ def _paged_assign(query: str, corpus, *, pairs: list[tuple[str, str]],
         for page in range(1, max_pages + 1):
             if len(loaded) >= ceiling:
                 break
-            candidates = index.nominate(
-                query,
-                pairs=pairs,
-                scores=scores,
-                loaded=loaded,
-                limit=min(page_size, ceiling - len(loaded)),
-                exact_indexes=exact_indexes,
-                group_indexes=group_indexes,
+            candidates = (
+                [int(unit["id"]) for unit in index.units]
+                if single_page else
+                index.nominate(
+                    query,
+                    pairs=pairs,
+                    scores=scores,
+                    loaded=loaded,
+                    limit=min(page_size, ceiling - len(loaded)),
+                    exact_indexes=exact_indexes,
+                    group_indexes=group_indexes,
+                )
             )
             if not candidates:
                 break
