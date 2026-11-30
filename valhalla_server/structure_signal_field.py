@@ -16,7 +16,7 @@ import re
 import time
 from typing import Any
 
-from valhalla_server import model_binding
+from valhalla_server import feature_flags, model_binding
 from valhalla_server.model_binding import complete as bound_complete, status
 from valhalla_server.sequence_signals import (
     build_signal_groups,
@@ -25,7 +25,6 @@ from valhalla_server.sequence_signals import (
 )
 
 POLICY = "fate_structure_signal_assign"
-ANSWER_POLICY = "fate_structure_answer_assign"
 _ANSWER_STOPWORDS = frozenset({
     "according", "answer", "document", "explanation", "mentioned", "only",
     "provide", "question", "required", "special", "text", "what", "which",
@@ -44,14 +43,7 @@ SYSTEM = (
     "omit any id."
 )
 
-ANSWER_SYSTEM = (
-    "You are Fate's structure id-value reader. Given one assigned signal id "
-    "and its text, write only the exact value requested by QUERY. Do not "
-    "explain, do not restate the question, and do not copy the whole passage. "
-    "Return JSON with the answer string."
-)
-
-ANSWER_SCHEMA = {
+ANSWER_READ_SCHEMA = {
     "type": "object",
     "properties": {"answer": {"type": "string"}},
     "required": ["answer"],
@@ -124,16 +116,7 @@ def _window_chars() -> int:
 
 
 def _enabled() -> bool:
-    return os.environ.get("VALHALLA_STRUCTURE_FIELD", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
-
-
-def _natural_enabled() -> bool:
-    """Self-formed field constraint mode: no post-hoc answer anchor."""
-    return os.environ.get("VALHALLA_STRUCTURE_NATURAL", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+    return feature_flags.enabled("VALHALLA_STRUCTURE_FIELD")
 
 
 def effective_query(question: str, corpus) -> str:
@@ -311,82 +294,6 @@ def _anchor_terms(query: str) -> list[str]:
     return sorted(unique, key=lambda token: (-len(token), token))
 
 
-def _answer_window(query: str, signals: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Follow the assigned id with the strongest query-anchor connection."""
-    from valhalla_server import field_retrieval
-    if field_retrieval.enabled() and signals:
-        retrieved = field_retrieval.retrieve_answer_signals(query, {"signals": signals})
-        if retrieved:
-            merged = {signal.get("id"): signal for signal in signals}
-            for signal in retrieved:
-                merged.setdefault(signal.get("id"), signal)
-            signals = list(merged.values())
-    for anchor in _anchor_terms(query):
-        hits = [
-            signal for signal in signals
-            if anchor in (signal.get("text") or "").casefold()
-        ]
-        if hits:
-            best = max(hits, key=lambda signal: (signal.get("score", 0.0), -signal.get("id", 0)))
-            text = best.get("text") or ""
-            position = text.casefold().find(anchor)
-            if position >= 0:
-                text = text[max(0, position - 400):position + len(anchor) + 800]
-            return {**best, "anchor": anchor, "window": text}
-    return None
-
-
-def _assign_answer(query: str, field: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """One id-bound interaction: read the exact value from the winning signal."""
-    from valhalla_server.bound_fate import _extract_json
-
-    window = _answer_window(query, field.get("signals") or [])
-    if not window or not window.get("window"):
-        return {}, {"purpose": ANSWER_POLICY, "ok": False, "reason": "no_anchor_window"}
-    record = {
-        "query": query,
-        "id": window.get("id"),
-        "signal_id": window.get("signal_id"),
-        "line_index": window.get("line_index"),
-        "text": window["window"],
-    }
-    messages = [
-        {"role": "system", "content": ANSWER_SYSTEM},
-        {"role": "user", "content": json.dumps(record, ensure_ascii=False)},
-    ]
-    t0 = time.perf_counter()
-    result = bound_complete(
-        messages,
-        temperature=0.0,
-        max_tokens=128,
-        response_format={"type": "json_schema", "json_schema": {"name": ANSWER_POLICY, "schema": ANSWER_SCHEMA}},
-        timeout=float(os.environ.get("VALHALLA_TEST_FATE_PROBE_TIMEOUT") or 300),
-    )
-    entry = {
-        "purpose": ANSWER_POLICY,
-        "model": (status() or {}).get("model"),
-        "seconds": round(time.perf_counter() - t0, 3),
-        "usage": result.usage,
-        "raw_preview": (result.text or "")[:300],
-    }
-    payload = _extract_json(result.text or "")
-    raw = payload.get("answer") if isinstance(payload, dict) else None
-    answer = raw.strip() if isinstance(raw, str) else ""
-    if answer.startswith('"') and answer.endswith('"') and len(answer) >= 2:
-        answer = answer[1:-1].strip()
-    if len(answer) > 200 or not answer or answer.casefold() not in window["window"].casefold():
-        entry.update(ok=False, reason="answer_not_grounded_in_signal")
-        return {}, entry
-    entry.update(ok=True, answer=answer, id=window.get("id"))
-    return {
-        "id": window.get("id"),
-        "signal_id": window.get("signal_id"),
-        "line_index": window.get("line_index"),
-        "anchor": window.get("anchor"),
-        "answer": answer,
-    }, entry
-
-
 def _read_field_answer(query: str, signal: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read a value only from the id selected by the field constraint."""
     from valhalla_server.bound_fate import _extract_json
@@ -409,7 +316,7 @@ def _read_field_answer(query: str, signal: dict[str, Any]) -> tuple[dict[str, An
         messages,
         temperature=0.0,
         max_tokens=96,
-        response_format={"type": "json_schema", "json_schema": {"name": ANSWER_READ_POLICY, "schema": ANSWER_SCHEMA}},
+        response_format={"type": "json_schema", "json_schema": {"name": ANSWER_READ_POLICY, "schema": ANSWER_READ_SCHEMA}},
         timeout=float(os.environ.get("VALHALLA_TEST_FATE_PROBE_TIMEOUT") or 300),
     )
     entry = {
@@ -851,16 +758,15 @@ def assign_and_compute(question: str, corpus, *, cache: dict | None = None) -> t
             continue
         index = unit["line_index"]
         by_line[index] = max(by_line.get(index, 0.0), value)
-    natural = _natural_enabled()
     field = compute(
         query, corpus, responses=by_line,
-        window_scores=scores if natural else None,
+        window_scores=scores,
         traces=traces,
     )
     field["outer_question"] = question
     choice = bool(re.search(r"(?m)^[A-D]\.\s", query or ""))
     single_value = query.casefold().startswith("what is ") and "?" in query
-    if natural and not choice:
+    if not choice:
         _apply_natural_constraint(query, field)
         ranked = field.get("signals") or []
         winner = ranked[0] if ranked else None
@@ -893,17 +799,6 @@ def assign_and_compute(question: str, corpus, *, cache: dict | None = None) -> t
                 "constraint": constraint,
                 "energy_gap": round(energy_gap, 4),
             })
-    elif not natural and query.casefold().startswith("what is ") and "?" in query:
-        try:
-            assignment, entry = _assign_answer(query, field)
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-            assignment, entry = {}, {
-                "purpose": ANSWER_POLICY,
-                "ok": False,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
-        field["answer_assignment"] = assignment
-        field.setdefault("probe_calls", []).append(entry)
     if choice:
         try:
             assignment, entries = _assign_choice_options(query, field)

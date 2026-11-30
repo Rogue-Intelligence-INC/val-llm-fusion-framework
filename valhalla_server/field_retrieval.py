@@ -14,7 +14,6 @@ The caller still decides the final value with a bound-model interaction.
 from __future__ import annotations
 
 import math
-import os
 import re
 from collections import Counter
 from typing import Any
@@ -56,9 +55,9 @@ _STRONG_CONTRAST = ("rather than", "instead of", "whereas", "unlike",
 
 
 def enabled() -> bool:
-    return os.environ.get("VALHALLA_FIELD_RETRIEVAL", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+    from valhalla_server import feature_flags
+
+    return feature_flags.enabled("VALHALLA_FIELD_RETRIEVAL")
 
 
 def _tokens(text: str) -> set[str]:

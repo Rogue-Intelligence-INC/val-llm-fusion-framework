@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +22,11 @@ def _completion(text, *, model="mistral-24b-valhalla-q4", prompt=100, completion
 
 class BoundFateTests(unittest.TestCase):
     def setUp(self):
+        # These tests exercise the legacy line-probe fallback. The natural
+        # structure field is the default main mode, so disable it explicitly.
+        legacy = patch.dict(os.environ, {"VALHALLA_STRUCTURE_FIELD": "0"})
+        legacy.start()
+        self.addCleanup(legacy.stop)
         bound_fate.drain_calls()
         model_binding.unbind()
         model_binding.bind_local(

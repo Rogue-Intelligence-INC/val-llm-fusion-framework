@@ -186,7 +186,7 @@ def main() -> int:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     model_binding.complete = tracked
-    from valhalla_server import evidence, internal
+    from valhalla_server import evidence, feature_flags, internal
     from valhalla_server.choice_signals import infer_choice_options, leading_option_from_text
     from valhalla_server.sessions import SessionStore
 
@@ -196,6 +196,7 @@ def main() -> int:
         "evidence", "bound_fate", "choice_signals", "fuzzy_signals",
         "evidence_completion", "fate_step_correction", "fate_coverage",
         "structure_signal_field", "sequence_signals", "multi_strength",
+        "feature_flags", "field_retrieval",
     ]
     report = {
         "started": datetime.now(TZ).isoformat(),
@@ -206,6 +207,12 @@ def main() -> int:
         "multi_strength": True,
         "binding": model_binding.status(),
         "arm": "official_model_and_fate_only",
+        "mode": {
+            "architecture": "natural_structure_field",
+            "structure_field": feature_flags.enabled("VALHALLA_STRUCTURE_FIELD"),
+            "field_retrieval": feature_flags.enabled("VALHALLA_FIELD_RETRIEVAL"),
+            "skip_fate_probe": feature_flags.enabled("VALHALLA_SKIP_FATE_PROBE", default=False),
+        },
         "benchmark_ingest_cap_lifted": True,
         "test_timeout_seconds": args.client_timeout,
         "test_prompt_budget": args.prompt_budget,
