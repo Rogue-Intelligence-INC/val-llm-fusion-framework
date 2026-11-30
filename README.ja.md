@@ -43,6 +43,15 @@ basin** へ更新しました。適応判別は場形成前に実行し、Fate �
 NIAH **2/2**（`output/choice-generalized-verify-20261130`）。三言語の詳細は
 [`docs/releases/choice-field-basin-generalization-20261130.md`](docs/releases/choice-field-basin-generalization-20261130.md) を参照。
 
+**シグナル主体の動的ページング（2026-11-30、オプトイン）**：
+`VALHALLA_DYNAMIC_SIGNAL_PAGING=1` で場の重力に応じて signal unit を
+ページ読み込みし、長行は tokenizer で分割、割り当て済み信号はセッション
+sidecar で再利用します。既定は全量読み込みのままで、winner / NIAH ゲートは
+不変です。関連環境変数：`VALHALLA_SIGNAL_PAGE_SIZE`（既定 12）、
+`VALHALLA_SIGNAL_MAX_PAGES`（既定 8）、`VALHALLA_STRUCTURE_UNIT_TOKENS`
+（既定 `PROMPT_TOKEN_BUDGET // 2`、256..900 に制限）。詳細は
+[`docs/releases/dynamic-signal-paging-20261130.md`](docs/releases/dynamic-signal-paging-20261130.md)。
+
 ## 実測エビデンス（2026-11-15 本機で新鮮再実行）
 
 - Extreme targeted 806 問：**12/12**、捏造トークン **0**

@@ -23,7 +23,7 @@ def _incubate(lines):
     return {"corpus": list(lines), "probe_backend": "bound_model"}
 
 
-def _infer_question(session, question):
+def _infer_question(session, question, **_kwargs):
     row = {
         "fog_decision": {"decision": "withhold", "reason": "bound_model_no_scores"},
         "fate_grasp": {

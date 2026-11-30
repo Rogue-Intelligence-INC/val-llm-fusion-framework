@@ -32,7 +32,7 @@ DEFAULT_TENANT = "default"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     tenant TEXT NOT NULL, session_id TEXT NOT NULL, model TEXT NOT NULL,
-    session TEXT, corpus TEXT, media TEXT,
+    session TEXT, corpus TEXT, media TEXT, signal_index TEXT,
     created REAL NOT NULL, updated REAL NOT NULL,
     PRIMARY KEY (tenant, session_id, model));
 CREATE INDEX IF NOT EXISTS sessions_tenant ON sessions(tenant, updated);
@@ -71,6 +71,9 @@ class SessionStore:
                 self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=NORMAL")
             self._db.executescript(_SCHEMA)
+            columns = {row[1] for row in self._db.execute("PRAGMA table_info(sessions)")}
+            if "signal_index" not in columns:
+                self._db.execute("ALTER TABLE sessions ADD COLUMN signal_index TEXT")
         self._key_locks: dict[SessionKey, threading.RLock] = {}
         self._key_locks_guard = threading.Lock()
 
@@ -128,6 +131,14 @@ class SessionStore:
     def put_media(self, key: object, items: list[dict]) -> None:
         self._put(key, "media", list(items))
 
+    def signal_index(self, key: object) -> dict | None:
+        """Corpus-bound Fate signal sidecar (dynamic paging only)."""
+        value = self._get(key, "signal_index")
+        return value if isinstance(value, dict) else None
+
+    def put_signal_index(self, key: object, index: dict) -> None:
+        self._put(key, "signal_index", index)
+
     def put_document(self, key: SessionKey, session: dict, document: dict) -> None:
         """Commit an engine session and its source metadata in one SQLite write."""
         self._put(key, "session", {"engine": session, "document": document, "activation_id": uuid4().hex})
@@ -151,7 +162,7 @@ class SessionStore:
                 self._db.execute("DELETE FROM sessions WHERE tenant=? AND session_id=? AND model=?",
                                  (k.tenant, k.session_id, k.model))
             else:
-                self._db.execute("UPDATE sessions SET session=NULL, corpus=NULL, updated=? "
+                self._db.execute("UPDATE sessions SET session=NULL, corpus=NULL, signal_index=NULL, updated=? "
                                  "WHERE tenant=? AND session_id=? AND model=?",
                                  (time.time(), k.tenant, k.session_id, k.model))
 

@@ -115,6 +115,65 @@ def _window_chars() -> int:
     return int(raw) if raw.isdigit() and int(raw) > 0 else WINDOW_CHARS
 
 
+def _paging_enabled() -> bool:
+    """Dynamic signal paging is opt-in; the ordinary full read stays default."""
+    return feature_flags.enabled("VALHALLA_DYNAMIC_SIGNAL_PAGING", default=False)
+
+
+def _paging_config() -> dict[str, int]:
+    from valhalla_server.bound_fate import MAX_LINES_PER_BATCH
+
+    def positive(name: str, default: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        return int(raw) if raw.isdigit() and int(raw) > 0 else default
+
+    return {
+        "page_size": positive("VALHALLA_SIGNAL_PAGE_SIZE", min(12, MAX_LINES_PER_BATCH)),
+        "max_pages": positive("VALHALLA_SIGNAL_MAX_PAGES", 8),
+        "unit_tokens": positive("VALHALLA_STRUCTURE_UNIT_TOKENS", 0),
+    }
+
+
+def _unit_token_budget() -> int:
+    from valhalla_server.bound_fate import PROMPT_TOKEN_BUDGET
+
+    default = max(256, min(900, PROMPT_TOKEN_BUDGET // 2))
+    configured = _paging_config()["unit_tokens"]
+    if configured > 0:
+        return max(256, min(900, configured))
+    return default
+
+
+def _token_chunks(text: str, budget: int) -> list[str]:
+    """Cut a long line by the bound tokenizer instead of a fixed char count."""
+    if not text:
+        return [""]
+    if model_binding.token_count(text) <= budget:
+        return [text]
+    out: list[str] = []
+    start = 0
+    while start < len(text):
+        low, high, best = 1, min(len(text) - start, budget * 8), 1
+        while low <= high:
+            middle = (low + high) // 2
+            if model_binding.token_count(text[start:start + middle]) <= budget:
+                best = middle
+                low = middle + 1
+            else:
+                high = middle - 1
+        cut = min(len(text), start + best)
+        if cut < len(text):
+            floor = start + max(1, best // 2)
+            space = text.rfind(" ", floor, cut)
+            if space >= floor:
+                cut = space + 1
+        if cut <= start:
+            cut = min(len(text), start + 1)
+        out.append(text[start:cut])
+        start = cut
+    return out
+
+
 def _enabled() -> bool:
     return feature_flags.enabled("VALHALLA_STRUCTURE_FIELD")
 
@@ -149,13 +208,27 @@ def effective_query(question: str, corpus) -> str:
 
 
 def build_units(corpus) -> list[dict[str, Any]]:
-    """Fate id signals over the whole read sequence; long lines become windows."""
+    """Fate id signals over the whole read sequence; long lines become windows.
+
+    With dynamic paging enabled, long lines are cut by the bound tokenizer so
+    a single signal unit can never exceed a prompt batch. The default path
+    keeps the historical character window for byte-for-byte behavior.
+    """
     corpus = list(corpus or [])
+    token_aware = _paging_enabled()
     width = _window_chars()
+    budget = _unit_token_budget() if token_aware else 0
     units: list[dict[str, Any]] = []
     for index, text in enumerate(corpus):
         text = text or ""
-        if len(text) <= width:
+        if token_aware:
+            chunks = _token_chunks(text, budget)
+            parts: list[tuple[int, str]] = []
+            offset = 0
+            for chunk in chunks:
+                parts.append((offset, chunk))
+                offset += len(chunk)
+        elif len(text) <= width:
             parts = [(0, text)]
         else:
             parts = [(offset, text[offset:offset + width])
@@ -286,6 +359,129 @@ def _assign_batch(question: str, batch: list[dict[str, Any]]) -> tuple[dict[int,
     entry["ok"] = True
     entry["assigned"] = len(scores)
     return scores, entry
+
+
+def _structure_group_indexes(query: str, corpus) -> list[int]:
+    """Source lines in structure groups; page-in hints, never a verdict."""
+    structure = detect_sequence_structure(query, corpus)
+    out: list[int] = []
+    for raw in build_signal_groups(structure, corpus):
+        for index in (raw.get("member_indexes") or []):
+            if type(index) is int and index not in out:
+                out.append(index)
+    return out
+
+
+def _paged_assign(query: str, corpus, *, sidecar: dict[str, Any] | None):
+    """Assign only gravity-nominated units, keeping the unloaded text off-prompt."""
+    from valhalla_server import fate_coverage, signal_store
+
+    config = _paging_config()
+    page_size = config["page_size"]
+    max_pages = config["max_pages"]
+    query_hash = signal_store.query_fingerprint(query, corpus)
+    index = signal_store.SignalStore.from_dict(sidecar, corpus) if sidecar else None
+    reuse = None
+    if index is not None:
+        assignments = sidecar.get("assignments") or {}
+        cached = assignments.get(query_hash) if isinstance(assignments, dict) else None
+        if isinstance(cached, dict) and isinstance(cached.get("scores"), dict):
+            reuse = cached
+    if index is None:
+        units = build_units(corpus)
+        index = signal_store.SignalStore.build(
+            query, corpus, units,
+            window_kind="token" if _paging_enabled() else "chars",
+        )
+    pairs = re.findall(r"(?m)^([A-D])\.\s*(.+)$", query or "")
+    exact_indexes = fate_coverage.exact_identifier_source_indexes(query, corpus)
+    group_indexes = _structure_group_indexes(query, corpus)
+    scores: dict[int, float] = {}
+    loaded: set[int] = set()
+    traces: list[dict[str, Any]] = []
+    pages = 0
+    if reuse is not None:
+        for key, value in reuse["scores"].items():
+            if not str(key).isdigit():
+                continue
+            try:
+                scores[int(key)] = max(0.0, float(value))
+            except (TypeError, ValueError):
+                continue
+        loaded = {
+            int(uid) for uid in (reuse.get("loaded") or [])
+            if str(uid).isdigit() and int(uid) in index.by_id
+        }
+        pages = int(reuse.get("pages") or 0)
+        traces.append({
+            "purpose": "fate_signal_page_assign", "ok": True, "reused": True,
+            "n_units": len(loaded), "pages": pages, "signal_paging": True,
+        })
+    else:
+        ceiling = min(len(index.units), page_size * max_pages)
+        for page in range(1, max_pages + 1):
+            if len(loaded) >= ceiling:
+                break
+            candidates = index.nominate(
+                query,
+                pairs=pairs,
+                scores=scores,
+                loaded=loaded,
+                limit=min(page_size, ceiling - len(loaded)),
+                exact_indexes=exact_indexes,
+                group_indexes=group_indexes,
+            )
+            if not candidates:
+                break
+            admitted = False
+            for batch in _structure_pack(query, [index.by_id[uid] for uid in candidates]):
+                batch_ids = {int(unit["id"]) for unit in batch}
+                try:
+                    batch_scores, entry = _assign_batch(query, batch)
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                    traces.append({
+                        "purpose": "fate_signal_page_assign", "ok": False,
+                        "page": page, "signal_paging": True,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    continue
+                scores.update(batch_scores)
+                loaded.update(batch_ids)
+                admitted = True
+                entry["purpose"] = "fate_signal_page_assign"
+                entry["page"] = page
+                entry["signal_paging"] = True
+                traces.append(entry)
+            pages = page
+            if not admitted:
+                break
+            if pairs and len(loaded) >= min(ceiling, page_size * 2):
+                report = signal_store.field_retrieval.contrast_field(
+                    index.provisional_field(scores, only=loaded), pairs
+                )
+                if any(bool(basin.get("complementary")) for basin in report["basins"].values()):
+                    break
+    if not scores and reuse is None:
+        return None
+    sidecar_out = index.to_dict()
+    prior = (sidecar or {}).get("assignments") if isinstance(sidecar, dict) else None
+    assignments = dict(prior) if isinstance(prior, dict) else {}
+    assignments[query_hash] = {
+        "scores": {str(uid): round(value, 4) for uid, value in scores.items()},
+        "loaded": sorted(loaded),
+        "pages": pages,
+    }
+    sidecar_out["assignments"] = assignments
+    return {
+        "scores": scores,
+        "traces": traces,
+        "units": index.units,
+        "sidecar": sidecar_out,
+        "loaded": sorted(loaded),
+        "pages": pages,
+        "reused": reuse is not None,
+        "total_units": len(index.units),
+    }
 
 
 def _anchor_terms(query: str) -> list[str]:
@@ -576,10 +772,11 @@ def _connections(question: str, corpus, units, field: dict[str, Any]) -> list[di
 
 def compute(question: str, corpus, *, responses: dict[int, float] | None = None,
             window_scores: dict[int, float] | None = None,
-            traces: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+            traces: list[dict[str, Any]] | None = None,
+            units: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Fate physics over an already assigned id-signal field (pure, one pass)."""
     corpus = list(corpus or [])
-    units = build_units(corpus)
+    units = list(units) if units is not None else build_units(corpus)
     assigned = responses or {}
     assigned_windows = window_scores or {}
     signals = []
@@ -736,35 +933,71 @@ def _apply_natural_constraint(query: str, field: dict[str, Any]) -> dict[str, An
     return field
 
 
-def assign_and_compute(question: str, corpus, *, cache: dict | None = None) -> tuple[dict[int, float], dict[str, Any]]:
-    """Idle-safe entry: assign values only when enabled and a model is bound."""
+def assign_and_compute(question: str, corpus, *, cache: dict | None = None,
+                       session_key=None, store=None) -> tuple[dict[int, float], dict[str, Any]]:
+    """Idle-safe entry: assign values only when enabled and a model is bound.
+
+    ``session_key``/``store`` are optional. When dynamic paging is enabled they
+    persist a corpus-bound signal sidecar so a later turn can reuse the index
+    and already assigned units without re-loading the full sequence.
+    """
     corpus = list(corpus or [])
     if not _enabled() or not corpus:
         return {}, {}
     if not (status(optional=True) or {}).get("bound"):
         return {}, {}
     query = effective_query(question, corpus)
+    paging_enabled = _paging_enabled()
     key = hashlib.sha256(
-        json.dumps([question or "", query, corpus], ensure_ascii=False).encode()
+        json.dumps([question or "", query, corpus, paging_enabled], ensure_ascii=False).encode()
     ).hexdigest()
     if cache is not None and key in cache:
         cached = cache[key]
         return dict(cached["responses"]), dict(cached["field"])
-    units = _shuffled_units(query, build_units(corpus))
-    batches = _structure_pack(query, units)
-    scores: dict[int, float] = {}
-    traces: list[dict[str, Any]] = []
-    for batch in batches:
+    sidecar = None
+    if paging_enabled and store is not None and session_key is not None:
         try:
-            batch_scores, entry = _assign_batch(query, batch)
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-            traces.append({"purpose": POLICY, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
-            continue
-        scores.update(batch_scores)
-        traces.append(entry)
+            sidecar = store.signal_index(session_key)
+        except Exception:  # noqa: BLE001 - sidecar is an optimization
+            sidecar = None
+    paging = None
+    traces: list[dict[str, Any]] = []
+    if paging_enabled:
+        try:
+            paging = _paged_assign(query, corpus, sidecar=sidecar)
+        except Exception as exc:  # noqa: BLE001 - fall back to the full read
+            paging = None
+            traces = [{
+                "purpose": "fate_signal_page_assign", "ok": False,
+                "error": f"{type(exc).__name__}: {exc}", "signal_paging": True,
+            }]
+    if paging is not None:
+        units = paging["units"]
+        scores = dict(paging["scores"])
+        traces = list(paging["traces"])
+    else:
+        units = _shuffled_units(query, build_units(corpus))
+        batches = _structure_pack(query, units)
+        scores: dict[int, float] = {}
+        traces = traces if paging_enabled else []
+        for batch in batches:
+            try:
+                batch_scores, entry = _assign_batch(query, batch)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                traces.append({"purpose": POLICY, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            scores.update(batch_scores)
+            traces.append(entry)
+    # Only paged-in units are allowed to form the field. Unloaded text must not
+    # re-enter through retrieval priors, anchors, or the readout constraint.
+    if paging is not None:
+        loaded_ids = set(paging["loaded"])
+        active_units = [unit for unit in units if unit["id"] in loaded_ids]
+    else:
+        active_units = units
     # One value per source line: strongest window represents the line.
     by_line: dict[int, float] = {}
-    for unit in units:
+    for unit in active_units:
         value = scores.get(unit["id"])
         if value is None:
             continue
@@ -774,7 +1007,30 @@ def assign_and_compute(question: str, corpus, *, cache: dict | None = None) -> t
         query, corpus, responses=by_line,
         window_scores=scores,
         traces=traces,
+        units=active_units,
     )
+    if paging is not None:
+        field["signal_paging"] = {
+            "enabled": True,
+            "window_kind": "token",
+            "pages": paging["pages"],
+            "loaded": paging["loaded"],
+            "total_units": paging["total_units"],
+            "reused": paging["reused"],
+            "sidecar_saved": False,
+        }
+        if store is not None and session_key is not None:
+            try:
+                store.put_signal_index(session_key, paging["sidecar"])
+                field["signal_paging"]["sidecar_saved"] = True
+            except Exception as exc:  # noqa: BLE001 - sidecar is an optimization
+                field["signal_paging"]["sidecar_error"] = f"{type(exc).__name__}: {exc}"
+    elif paging_enabled:
+        field["signal_paging"] = {
+            "enabled": True,
+            "window_kind": "token",
+            "fallback": True,
+        }
     field["outer_question"] = question
     choice = bool(re.search(r"(?m)^[A-D]\.\s", query or ""))
     single_value = query.casefold().startswith("what is ") and "?" in query

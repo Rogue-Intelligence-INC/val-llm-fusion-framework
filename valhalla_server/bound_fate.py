@@ -510,11 +510,14 @@ def score_lines_subset(question: str, batch: list[tuple[int, str]]) -> tuple[dic
 _STRUCTURE_CACHE: dict[str, dict[str, Any]] = {}
 
 
-def infer_question(session: dict, question: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def infer_question(session: dict, question: str, *, session_key=None,
+                   store=None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Official Fate probe: one bound-model scoring of the workspace corpus."""
     lines = list(session.get("corpus") or [])
     from valhalla_server.structure_signal_field import assign_and_compute
-    structure_scores, structure_field = assign_and_compute(question, lines, cache=_STRUCTURE_CACHE)
+    structure_scores, structure_field = assign_and_compute(
+        question, lines, cache=_STRUCTURE_CACHE, session_key=session_key, store=store
+    )
     if structure_field:
         scores, traces = structure_scores, structure_field.get("probe_calls") or []
     else:

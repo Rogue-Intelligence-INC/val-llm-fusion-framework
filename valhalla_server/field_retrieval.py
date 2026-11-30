@@ -340,6 +340,19 @@ def contrast_windows(field: dict[str, Any], pairs: list[tuple[str, str]],
     return contrast_field(field, pairs, fuzzy=fuzzy)["scores"]
 
 
+def option_anchor_terms(pairs: list[tuple[str, str]]) -> dict[str, dict[str, float]]:
+    """Public view of option-exclusive anchors for signal page-in scoring.
+
+    This is evidence selection only: it never assigns a label or winner.
+    """
+    return _anchor_terms(pairs)
+
+
+def contrast_cue(text: str) -> tuple[float, str | None]:
+    """Public view of the graded contrast cue used for page-in pairing."""
+    return _cue(text)
+
+
 def _query_ranking(rows: list[dict[str, Any]], query: str,
                    idf: dict[str, float]) -> tuple[list[int], dict[int, list[str]]]:
     terms = _expanded_terms(query)

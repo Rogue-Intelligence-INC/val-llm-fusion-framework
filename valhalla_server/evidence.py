@@ -628,7 +628,10 @@ def _ask_fate_verified(result, key, workspace, corpus, config, question, facets,
 
     def probe(current, expected):
         def read(text):
-            row, returned = bound_fate.infer_question(current, text)
+            sidecar = {}
+            if expected is corpus or expected == corpus:
+                sidecar = {"session_key": key, "store": internal.store()}
+            row, returned = bound_fate.infer_question(current, text, **sidecar)
             if not corpus_compatible(returned.get("corpus"), expected).ok:
                 raise OSError("Fate probe changed the active evidence")
             marked = model_binding.mark_engine_probe(row)
