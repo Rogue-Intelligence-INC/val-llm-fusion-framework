@@ -10,6 +10,21 @@ A llama.cpp process may still be *one* way to host a model. It is not the
 product runtime, and a chat completion is not a native Fate hidden-state
 forward.
 
+### Local modelops launcher tuning (not the official binding path)
+
+`valhalla_server.head_server` starts the decode-head llama-server for the
+modelops / `/v1/decode-heads/<id>/deploy` path. It reads two optional env vars
+on every `start()`:
+
+- `VALHALLA_LLAMA_NGL` (default `99`, also accepts `auto` / `all`): static
+  GPU/CPU layer split.
+- `VALHALLA_LLAMA_SLEEP_IDLE_SECONDS` (default `-1` = disabled): llama.cpp idle
+  sleep, which unloads weights + KV cache after inactivity and transparently
+  reloads on the next request.
+
+`GET /v1/decode-heads` reports the active `ngl` / `sleep_idle_seconds`.
+Official evidence binding through `model_binding` is unaffected.
+
 ## Public interface
 
 ```python
