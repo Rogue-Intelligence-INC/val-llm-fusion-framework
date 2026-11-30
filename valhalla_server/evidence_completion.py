@@ -5,7 +5,7 @@ from http.client import HTTPException
 import json
 import re
 
-from valhalla_server import prompt_budget
+from valhalla_server import dialogue_context, prompt_budget
 from valhalla_server.model_binding import complete as bound_complete, current as bound_model
 
 from valhalla_server.fate_field import finite
@@ -312,6 +312,9 @@ def local_answer(question, primary, candidates, *, preserve_order=None):
     record, mapping = _canonical_prompt(
         question, primary, candidates, preserve_order=bool(preserve_order),
     )
+    topic_context = dialogue_context.current_payload()
+    if topic_context:
+        record = {**record, "topic_context": topic_context}
     proposal = _local_request(record, policy=MODEL_HYBRID_POLICY, system=MODEL_SYSTEM,
                               schema=MODEL_SCHEMA, max_tokens=192)
     return _remap_sources(proposal, mapping)

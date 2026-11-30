@@ -37,26 +37,41 @@ LoCoMo leaderboard (same-question comparisons and boundaries:
    a new checkpoint (the original is untouched), with model card and
    hashed registry.
 
-## Latest fix (2026-11-30)
+## Current state (2026-11-30)
 
-Choice option formation now uses **fuzzy anchors + complementary basins**
-instead of a narrow negation prior. Adaptive discrimination runs before field
-formation; Fate completion only widens and verifies the evidence pool, never
-locking a winner/label/answer. Verification: **347/347** unit tests, plus a
-fresh end-to-end replay with **2/2 choice** and **2/2 NIAH**
-(`output/choice-generalized-verify-20261130`). Trilingual details:
-[`docs/releases/choice-field-basin-generalization-20261130.md`](docs/releases/choice-field-basin-generalization-20261130.md).
+The default main path is the **natural structure-field chain** with signal-first
+dynamic paging enabled. Field energy is Fate score only: no manual synonyms, no
+fixed contrast bonuses, no retrieval-rank/anchor/answer-window energy, and no
+LLM locking of winner / label / answer. Choice keeps a single comparative
+assignment; the NIAH exact-id / near-name abstain gate is unchanged. See the
+full feature map: [`docs/CURRENT_CAPABILITIES_20261130.md`](docs/CURRENT_CAPABILITIES_20261130.md).
 
-**Signal-first dynamic paging (2026-11-30, default on).** Signal units are
-loaded by field gravity, long lines are cut with the bound tokenizer, assigned
-signals are reused from a session sidecar, and single-page corpora skip the
-nominator. Explicit `VALHALLA_DYNAMIC_SIGNAL_PAGING=0/false/no/off` falls back
-to the full read without injecting `signal_paging`; the winner / NIAH gates
-are unchanged. Related env vars: `VALHALLA_SIGNAL_PAGE_SIZE`
-(default 12), `VALHALLA_SIGNAL_MAX_PAGES` (default 8), and
-`VALHALLA_STRUCTURE_UNIT_TOKENS` (default `PROMPT_TOKEN_BUDGET // 2`,
-clamped to 256..900). Details:
-[`docs/releases/dynamic-signal-paging-20261130.md`](docs/releases/dynamic-signal-paging-20261130.md).
+**Signal-first dynamic paging is default-on.** Unset or empty
+`VALHALLA_DYNAMIC_SIGNAL_PAGING` pages by field gravity; explicit
+`0/false/no/off` restores the full read and omits `signal_paging`. Defaults:
+`VALHALLA_SIGNAL_PAGE_SIZE=12`, `VALHALLA_SIGNAL_MAX_PAGES=8`,
+`VALHALLA_STRUCTURE_UNIT_TOKENS=max(256, min(900, PROMPT_TOKEN_BUDGET // 2))`.
+Sidecars remain corpus-fingerprint bound, query-hash cached, tenant isolated,
+and dropped with the session.
+
+**Dialogue context is a separate advisory pipeline.** Fate + LLM passively
+detect the active topic; repeated emphasis raises its group energy into a core
+topic, while unused topics decay. Multi-topic state is held as signal groups.
+The resulting `topic_context` is fed only to the final answer completion; it
+never enters winner scoring, judge prompts, or answer/label gates. It is
+persisted per session and cleared on session drop. `evidence.ask()` returns
+`topic_context` for audit.
+
+**Local decode-head launcher tuning is configurable.** The modelops launcher
+reads `VALHALLA_LLAMA_NGL` (default `99`) and
+`VALHALLA_LLAMA_SLEEP_IDLE_SECONDS` (default `-1` = disabled) on every start.
+Status reports both values. This changes only the local llama-server
+deployment path, not official `model_binding`.
+
+Verification: **388/388** unit tests, fresh choice + NIAH regressions with zero
+errors, real over-context paging ON/OFF comparison, and a dialogue-topic smoke
+showing literal → core promotion. Release detail is in
+[`docs/releases/`](docs/releases/).
 
 ## Measured evidence (fresh local reruns, 2026-11-15)
 

@@ -11,9 +11,13 @@
 不是 RAG 的替代品、不参加 LoCoMo 榜单竞争（同题实测对比与边界见
 `docs/VALHALLA_COMPETITIVE_COMPARISON_20261113.md`）。
 
-**最新修复（2026-11-30）**：choice 结构场把窄 negation 升级为「模糊锚点 + 互补 basin」；自适应判别前置到成场之前，Fate 补强只校验证据池、不锁 winner。单测 377/377，随机 choice 2/2、NIAH 2/2 端到端通过（新输出 `output/choice-generalized-verify-20261130`）。三语详情见 [`docs/releases/choice-field-basin-generalization-20261130.md`](docs/releases/choice-field-basin-generalization-20261130.md)。
+**当前主链路（2026-11-30）**：默认 natural structure field + 动态分页开启；场能量只来自 Fate score，无手工同义词、固定对比 bonus、retrieval rank/anchor/answer-window 能量，LLM 补强不锁 winner/label/answer。choice 保持单次 comparative 赋值，NIAH exact-id/near-name 闸门不变。单测 **388/388**。完整英文功能介绍见 [`docs/CURRENT_CAPABILITIES_20261130.md`](docs/CURRENT_CAPABILITIES_20261130.md)。
 
 **信号主体动态分页（2026-11-30，默认开启）**：按场重力分页加载，长行按 tokenizer 切窗，会话 sidecar 复用已赋值信号；单页语料跳过提名器。显式 `VALHALLA_DYNAMIC_SIGNAL_PAGING=0/false/no/off` 回退全量读取且不注入 `signal_paging`；winner/NIAH 闸门不变。相关变量：`VALHALLA_SIGNAL_PAGE_SIZE`（默认 12）、`VALHALLA_SIGNAL_MAX_PAGES`（默认 8）、`VALHALLA_STRUCTURE_UNIT_TOKENS`（默认 `PROMPT_TOKEN_BUDGET // 2`，夹在 256..900）。详情见 [`docs/releases/dynamic-signal-paging-20261130.md`](docs/releases/dynamic-signal-paging-20261130.md) 与 [`docs/releases/dynamic-paging-default-on-20261130.md`](docs/releases/dynamic-paging-default-on-20261130.md)。
+
+**对话上下文模块（2026-11-30，独立旁路）**：Fate + LLM 被动检测当前话题；topic group energy 累计并衰减，反复强调升级为 core topic，多话题按 signal group 保持。`topic_context` 只喂最终回答 completion，不进 winner / judge / answer gate；按 session 持久化并随 session drop 清理；`evidence.ask()` 返回结果带 `topic_context` 供审计。
+
+**本地解码头启动器配置（2026-11-30）**：`VALHALLA_LLAMA_NGL` 默认 `99`，`VALHALLA_LLAMA_SLEEP_IDLE_SECONDS` 默认 `-1`（禁用空闲卸载）；`GET /v1/decode-heads` 上报当前值。仅影响 modelops 本地 llama-server 启动路径，不改变官方 `model_binding`。
 
 **实测快照（2026-11-15 本机新鲜复跑，非历史记录）**：极限 targeted 806 题
 12/12、多模态 Fate-native 6/9、编造恒 0；本地版 312 轮极限核心 90/90、

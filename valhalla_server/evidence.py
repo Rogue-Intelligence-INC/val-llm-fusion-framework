@@ -8,7 +8,7 @@ import re
 from uuid import uuid4
 from typing import Any
 
-from valhalla_server import bound_fate, internal, model_binding
+from valhalla_server import bound_fate, dialogue_context, internal, model_binding
 from valhalla_server.evidence_completion import (
     CANONICAL_RECHECK, candidate_pool, complete, local_answer, local_judge,
     native_responses, prioritize_write_pool,
@@ -1021,6 +1021,17 @@ def ask(key: SessionKey, folder: str | None, question: str, *, facets=(), api_re
     layout = document.get("signal_layout")
     original_lines = document["lines"]
     engine_lines = [original_lines[i] for i, _ in layout] if layout is not None else original_lines
-    return _ask_fate_verified(result, key, workspace, engine_lines, {}, question,
-                             requested_facets(question, facets),
-                             api_review, api_feedback)
+    token, detected = dialogue_context.begin_turn(key, question)
+    answer_result = None
+    try:
+        answer_result = _ask_fate_verified(result, key, workspace, engine_lines, {}, question,
+                                          requested_facets(question, facets),
+                                          api_review, api_feedback)
+        return answer_result
+    finally:
+        topic_context = dialogue_context.finish_turn(
+            token, key, question,
+            (answer_result or {}).get("answer") or "", detected,
+        )
+        if isinstance(answer_result, dict):
+            answer_result["topic_context"] = topic_context
